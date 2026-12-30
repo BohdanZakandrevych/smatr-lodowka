@@ -29,7 +29,24 @@ The production configuration separates three HTTPS hostnames:
 | `api.promocjeskrapper.bozbase.com` | API guide, interactive docs, registration/login, API key management, and usage |
 | `endpoints.promocjeskrapper.bozbase.com` | Developer data routes under `/api/...`; each request requires a valid API key |
 
-Point all three hostnames through the HTTPS reverse proxy to the web container on port `8080` (or `WEB_PORT`) and preserve the original `Host` header so Nginx can route each host. `docker/nginx.conf` keeps a default host for local development. Set `PUBLIC_SITE_URL`, `API_PORTAL_URL`, and `API_ENDPOINTS_URL` in `.env` if using different origins, and update the matching Nginx `server_name` values and redirects; then recreate the API and web containers. CORS is automatically limited to the public-site and API-portal origins.
+Point all three hostnames through the HTTPS reverse proxy to the web container and preserve the original `Host` header so Nginx can route each host. The server-specific `docker-compose.server.yml` attaches only the web container to the existing external proxy network (default `edge`) with the stable DNS alias `promocjeskrapper-web`; the database, API, and scraper stay private on the project network. The override removes the web container's published host port, so requests go through the existing reverse proxy. `docker/promocjeskrapper-reverse-proxy.conf` is a standalone snippet to add to the existing Nginx configuration; it adds only these three virtual hosts and does not replace the other server blocks. Set `PROXY_DOCKER_NETWORK=edge` in the server `.env` to match the external network. If changing the public hostnames, update both the app origins and this snippet. CORS is automatically limited to the public-site and API-portal origins.
+
+On the server, add `docker/promocjeskrapper-reverse-proxy.conf` into the directory mounted at `/etc/nginx/conf.d` (or append its contents to the existing included config), then validate and reload the existing proxy:
+
+```bash
+docker exec prod-reverse-proxy-1 nginx -t
+docker exec prod-reverse-proxy-1 nginx -s reload
+```
+
+Deploy with the base and server Compose files together for every Compose command:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --wait db
+bash scripts/restore_deployment.sh /path/to/promocje-deployment-bundle.tar.gz
+docker compose -f docker-compose.yml -f docker-compose.server.yml up --build -d
+```
+
+For ongoing updates, run `docker compose -f docker-compose.yml -f docker-compose.server.yml pull` if using published images, or `docker compose -f docker-compose.yml -f docker-compose.server.yml up --build -d` to rebuild from the code. Check status and logs with `docker compose -f docker-compose.yml -f docker-compose.server.yml ps` and `docker compose -f docker-compose.yml -f docker-compose.server.yml logs -f api web scraper`. Do not run `docker compose down -v`; it deletes the database volume.
 
 The public viewer routes are intentionally anonymous and remain callable with `curl`; CORS only controls browser requests and is not authentication. Developer routes on the endpoints hostname return `401` when the API key is missing, invalid, or revoked. CORS allows browser clients from the site and API portal only; it does not prevent non-browser clients that have a valid key.
 
@@ -54,9 +71,9 @@ By default this creates a private `backups/promocje-deployment-<UTC timestamp>.t
 On the server, place the same project code in its deployment directory, create `.env` from `.env.example`, and set the server's database credentials, Gemini key, and domain configuration. If the latest code changes are not pushed to your Git remote, copy the current project files to the server rather than cloning an older revision. Do not start the API before restoring. Copy the bundle to the server, then run:
 
 ```bash
-docker compose up -d --wait db
+docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --wait db
 bash scripts/restore_deployment.sh /path/to/promocje-deployment-bundle.tar.gz
-docker compose up --build -d
+docker compose -f docker-compose.yml -f docker-compose.server.yml up --build -d
 ```
 
 Restore only proceeds when the target PostgreSQL database has no application tables and `downloaded_leaflets/` is absent or empty; it refuses to overwrite existing data. The bundle contains the database and leaflet images, not `.env` secrets or application source code. After restoring, the scraper can continue its normal schedule; already-recorded leaflet IDs remain in PostgreSQL and are skipped.

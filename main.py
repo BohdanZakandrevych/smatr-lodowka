@@ -5,7 +5,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 from urllib.parse import urljoin
 
 import requests
@@ -91,6 +91,10 @@ class PromoItem(BaseModel):
 class BatchExtraction(BaseModel):
     leaflet_validity: Optional[str] = Field(
         default=None, description="Overall validity range printed on cover/header/footer if visible."
+    )
+    store_variant: Optional[Literal["regular", "traditional_counter"]] = Field(
+        default=None,
+        description="Use traditional_counter only if page 1 explicitly says 'lada tradycyjna'; otherwise regular.",
     )
     items: List[PromoItem] = Field(
         default_factory=list,
@@ -323,6 +327,9 @@ def analyze_batch(
         (
             f"You are analyzing Polish supermarket promotional leaflet pages from '{store.upper()}' "
             f"(leaflet: {leaflet_id}, pages: {page_nums[0]}-{page_nums[-1]}).\n"
+            "For Biedronka only, classify this leaflet as `traditional_counter` only when page 1 "
+            "explicitly identifies it as `lada tradycyjna`; otherwise use `regular`. "
+            "Do not infer the traditional-counter type from products or offers. "
             "Extract the most valuable product deals on sale from every page shown below. "
             "Focus on real discounts, multi-buy promos (1+1 gratis, 2+1, etc.), staple foods, "
             "loyalty-app deals (Moja Biedronka, Lidl Plus, Kaufland Card), and strong non-food bargains. "
@@ -380,25 +387,51 @@ def analyze_batch(
 
 
 def deduplicate_items(items: list[dict]) -> list[dict]:
-    """Deduplicate identical offers across overlapping/repeated leaflet pages."""
-    seen = set()
-    unique = []
+    """Keep the most informative copy of same-name, same-price offers in one leaflet."""
+    selected = {}
     for item in items:
         key = (
-            item["product_name"].strip().lower(),
+            " ".join(item["product_name"].casefold().split()),
             round(float(item["promo_price_pln"]), 2),
-            (item.get("pack_size") or "").strip().lower(),
         )
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(item)
+        previous = selected.get(key)
+        if previous is None or _scraped_offer_information_score(item) > _scraped_offer_information_score(
+            previous
+        ):
+            selected[key] = item
+    unique = list(selected.values())
     unique.sort(key=lambda x: (-x.get("value_score", 0), x["promo_price_pln"]))
     return unique
 
 
+def _scraped_offer_information_score(item: dict) -> int:
+    brand = (item.get("brand") or "").strip().casefold()
+    if brand in {"różne", "rozne", "różne marki", "various"}:
+        brand = ""
+    details = (
+        brand,
+        item.get("category"),
+        item.get("regular_price_pln"),
+        item.get("discount_percent"),
+        item.get("pack_size"),
+        item.get("unit_price"),
+        item.get("promo_mechanism"),
+        item.get("loyalty_required"),
+        item.get("purchase_limit"),
+        item.get("valid_dates"),
+        item.get("notes"),
+    )
+    return sum(value is not None and bool(str(value).strip()) for value in details)
+
+
 def leaflet_was_analyzed(store: str, leaflet_id: str, analyzed_keys: set[tuple[str, str]]) -> bool:
     return (store.strip().lower(), str(leaflet_id)) in analyzed_keys
+
+
+def normalize_store_variant(store: str, value: str | None) -> str:
+    if store.strip().lower() == "biedronka" and (value or "").strip().lower() == "traditional_counter":
+        return "traditional_counter"
+    return "regular"
 
 
 # ---------------------------------------------------------------------------
@@ -462,16 +495,20 @@ def main():
                     continue
                 print(f"  Leaflet '{leaflet_name}': {len(pages)} pages")
                 items, validity = [], None
+                store_variant = "regular"
                 for batch_idx, batch in enumerate(chunk_pages(pages, args.batch_size), start=1):
                     print(f"    -> Batch {batch_idx}: pages {batch[0][0]}-{batch[-1][0]}")
                     parsed, batch_models = analyze_batch(client, store, leaflet_name, batch)
                     models_used.update(batch_models)
                     validity = validity or parsed.leaflet_validity
+                    if any(page_number == 1 for page_number, _, _ in batch):
+                        store_variant = normalize_store_variant(store, parsed.store_variant)
                     items.extend(p.model_dump() for p in parsed.items)
                 store_leaflets.append(
                     {
                         "leaflet_id": leaflet_name,
                         "validity": validity,
+                        "store_variant": store_variant,
                         "pages_processed": len(pages),
                         "offers_count": len(deduplicate_items(items)),
                         "offers": deduplicate_items(items),
@@ -521,6 +558,7 @@ def main():
                 all_items: list[dict] = []
                 validity: Optional[str] = None
                 saved_pages = 0
+                store_variant = "regular"
                 leaflet_dir = args.download_dir / store / leaflet_id
                 numbered_urls = list(enumerate(page_urls, start=1))
 
@@ -550,6 +588,8 @@ def main():
                     parsed, batch_models = analyze_batch(client, store, leaflet_id, downloaded_batch)
                     models_used.update(batch_models)
                     validity = validity or parsed.leaflet_validity
+                    if any(page_number == 1 for page_number, _, _ in downloaded_batch):
+                        store_variant = normalize_store_variant(store, parsed.store_variant)
                     all_items.extend(p.model_dump() for p in parsed.items)
 
                 if saved_pages != len(page_urls):
@@ -566,6 +606,7 @@ def main():
                         "leaflet_id": leaflet_id,
                         "source_url": leaflet_url,
                         "validity": validity,
+                        "store_variant": store_variant,
                         "pages_processed": len(page_urls),
                         "offers_count": len(deduped),
                         "offers": deduped,

@@ -27,6 +27,10 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
       TOKEN_TTL_DAYS: ${TOKEN_TTL_DAYS:-30}
       ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
+      SHOW_BIEDRONKA_VARIANTS: ${SHOW_BIEDRONKA_VARIANTS:-false}
+      PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-https://promocjeskrapper.bozbase.com}
+      API_PORTAL_URL: ${API_PORTAL_URL:-https://api.promocjeskrapper.bozbase.com}
+      API_ENDPOINTS_URL: ${API_ENDPOINTS_URL:-https://endpoints.promocjeskrapper.bozbase.com}
       DOWNLOAD_DIR: /app/downloaded_leaflets
     volumes:
       - ./downloaded_leaflets:/app/downloaded_leaflets

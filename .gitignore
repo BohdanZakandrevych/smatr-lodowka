@@ -32,6 +32,7 @@ pnpm-debug.log*
 
 # Downloaded leaflet scans and local database files
 /downloaded_leaflets/
+/backups/
 *.db
 *.sqlite
 *.sqlite3

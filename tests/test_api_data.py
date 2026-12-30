@@ -32,6 +32,23 @@ class ApiDataTests(unittest.TestCase):
         database.engine = self.previous_engine
         database.SessionLocal.configure(bind=self.previous_engine)
 
+    def test_database_initialization_adds_store_variant_to_legacy_schema(self) -> None:
+        legacy_engine = create_engine("sqlite://")
+        with legacy_engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE leaflets ("
+                "id INTEGER PRIMARY KEY, store VARCHAR(80) NOT NULL, "
+                "leaflet_id VARCHAR(120) NOT NULL, source_url TEXT, "
+                "validity VARCHAR(160), pages_processed INTEGER NOT NULL, "
+                "generated_at DATETIME NOT NULL, models_used TEXT NOT NULL)"
+            )
+        with patch.object(database, "engine", legacy_engine):
+            database.initialize_database()
+
+        columns = {column["name"] for column in database.inspect(legacy_engine).get_columns("leaflets")}
+        self.assertIn("store_variant", columns)
+        legacy_engine.dispose()
+
     def test_password_hash_and_bearer_token_authentication(self) -> None:
         password_hash = api._password_hash("correct horse battery")
         self.assertTrue(api._verify_password("correct horse battery", password_hash))
@@ -74,6 +91,132 @@ class ApiDataTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as error:
                 api.get_current_user(credentials, session)
             self.assertEqual(error.exception.status_code, 401)
+
+    def test_api_keys_are_revocable_and_usage_is_aggregated(self) -> None:
+        with database.session_scope() as session:
+            user = database.User(email="api-user@example.com", password_hash="unused")
+            session.add(user)
+            session.flush()
+            generated = api.create_api_key(api.ApiKeyRequest(name="test client"), user, session)
+            self.assertTrue(generated["api_key"].startswith("lo_"))
+            self.assertEqual(generated["key_prefix"], generated["api_key"][:12])
+            user_id = user.id
+            api_key_id = generated["id"]
+            api_key_value = generated["api_key"]
+
+        with database.session_scope() as session:
+            user = session.get(database.User, user_id)
+            request = SimpleNamespace(state=SimpleNamespace())
+            credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=api_key_value)
+            authenticated = api.get_api_key_user(request, credentials, session)
+            self.assertEqual(authenticated.id, user_id)
+            self.assertEqual(request.state.api_key_id, api_key_id)
+
+        api._record_api_usage(api_key_id, "/api/offers", 200)
+        api._record_api_usage(api_key_id, "/api/offers", 200)
+        api._record_api_usage(api_key_id, "/api/offers", 401)
+        with database.session_scope() as session:
+            user = session.get(database.User, user_id)
+            metrics = api.api_usage(user, session)
+            self.assertEqual(metrics["total_requests"], 3)
+            self.assertEqual(metrics["by_endpoint"], [{"endpoint": "/api/offers", "requests": 3}])
+            self.assertEqual(
+                {row["status_code"]: row["requests"] for row in metrics["by_status"]},
+                {200: 2, 401: 1},
+            )
+            api.revoke_api_key(api_key_id, user, session)
+
+        with database.session_scope() as session:
+            request = SimpleNamespace(state=SimpleNamespace())
+            credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=api_key_value)
+            with self.assertRaises(HTTPException) as error:
+                api.get_api_key_user(request, credentials, session)
+            self.assertEqual(error.exception.status_code, 401)
+
+    def test_public_viewer_routes_are_open_and_api_data_routes_require_keys(self) -> None:
+        schema = api.app.openapi()
+        protected = schema["paths"]["/api/offers"]["get"]
+        public = schema["paths"]["/api/public/offers"]["get"]
+        public_config = schema["paths"]["/api/public/config"]["get"]
+
+        self.assertIn("security", protected)
+        self.assertNotIn("security", public)
+        self.assertNotIn("security", public_config)
+
+    def test_openapi_routes_use_their_assigned_domain_hosts(self) -> None:
+        previous_schema = api.app.openapi_schema
+        try:
+            with (
+                patch.object(api.app, "servers", [{"url": "https://endpoints.example"}]),
+                patch.object(api, "API_PORTAL_URL", "https://api.example"),
+                patch.object(api, "PUBLIC_SITE_URL", "https://site.example"),
+            ):
+                api.app.openapi_schema = None
+                schema = api.app.openapi()
+        finally:
+            api.app.openapi_schema = previous_schema
+
+        self.assertEqual(schema["servers"], [{"url": "https://endpoints.example"}])
+        self.assertEqual(
+            schema["paths"]["/api/auth/token"]["servers"],
+            [{"url": "https://api.example"}],
+        )
+        self.assertEqual(
+            schema["paths"]["/api/public/offers"]["servers"],
+            [{"url": "https://site.example"}],
+        )
+        self.assertNotIn("/api/health", schema["paths"])
+        self.assertNotIn("/robots.txt", schema["paths"])
+        self.assertNotIn("/sitemap.xml", schema["paths"])
+
+    def test_biedronka_variant_display_flag_defaults_off(self) -> None:
+        with patch.dict(environ):
+            environ.pop("SHOW_BIEDRONKA_VARIANTS", None)
+            self.assertFalse(api._read_boolean_setting("SHOW_BIEDRONKA_VARIANTS"))
+        with patch.object(api, "SHOW_BIEDRONKA_VARIANTS", False):
+            self.assertFalse(api.public_config()["show_biedronka_variants"])
+        with patch.object(api, "SHOW_BIEDRONKA_VARIANTS", True):
+            self.assertTrue(api.public_config()["show_biedronka_variants"])
+
+    def test_sitemap_and_robots_use_configured_public_origin(self) -> None:
+        request = api.Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/sitemap.xml",
+                "scheme": "http",
+                "server": ("internal-api", 8000),
+                "client": ("127.0.0.1", 12345),
+                "headers": [(b"host", b"internal-api:8000")],
+                "query_string": b"",
+                "http_version": "1.1",
+            }
+        )
+        with (
+            patch.object(api, "PUBLIC_SITE_URL", "https://promocjes.example"),
+            patch.object(api, "API_PORTAL_URL", "https://api.promocjes.example"),
+        ):
+            robots = api.robots_txt(request).body.decode()
+            sitemap = api.sitemap_xml(request).body.decode()
+
+        self.assertIn("Sitemap: https://promocjes.example/sitemap.xml", robots)
+        self.assertIn("Disallow: /api/", robots)
+        self.assertIn("<loc>https://api.promocjes.example/api-guide</loc>", sitemap)
+        self.assertIn("<loc>https://api.promocjes.example/api-access</loc>", sitemap)
+        self.assertNotIn("internal-api", sitemap)
+        self.assertNotIn("https://promocjes.example/about</loc>", sitemap)
+
+    def test_public_config_exposes_three_configured_origins(self) -> None:
+        with (
+            patch.object(api, "PUBLIC_SITE_URL", "https://promocjes.example"),
+            patch.object(api, "API_PORTAL_URL", "https://api.promocjes.example"),
+            patch.object(api, "API_ENDPOINTS_URL", "https://endpoints.promocjes.example"),
+        ):
+            config = api.public_config()
+
+        self.assertEqual(config["public_site_url"], "https://promocjes.example")
+        self.assertEqual(config["api_portal_url"], "https://api.promocjes.example")
+        self.assertEqual(config["api_endpoints_url"], "https://endpoints.promocjes.example")
 
     def test_registration_flag_defaults_off_and_controls_signup(self) -> None:
         with patch.dict(environ):
@@ -142,12 +285,72 @@ class ApiDataTests(unittest.TestCase):
             self.assertEqual(stored.product_name, "Test milk")
             leaflet = session.scalar(select(database.Leaflet))
             self.assertEqual(leaflet.store, "lidl")
+            self.assertEqual(leaflet.store_variant, "regular")
             self.assertEqual(len(leaflet.offers), 1)
 
         analyzed_keys = database.get_analyzed_leaflet_keys()
         self.assertIn(("lidl", "test-1"), analyzed_keys)
         self.assertTrue(main.leaflet_was_analyzed("LIDL", "test-1", analyzed_keys))
         self.assertFalse(main.leaflet_was_analyzed("biedronka", "test-1", analyzed_keys))
+
+    def test_biedronka_magazine_variant_is_persisted_and_selectable(self) -> None:
+        database.persist_scrape_result(
+            {
+                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                "stores": {
+                    "biedronka": [
+                        {
+                            "leaflet_id": "regular-leaflet",
+                            "store_variant": "regular",
+                            "pages_processed": 1,
+                            "offers": [],
+                        },
+                        {
+                            "leaflet_id": "traditional-leaflet",
+                            "store_variant": main.normalize_store_variant(
+                                "biedronka", "traditional_counter"
+                            ),
+                            "pages_processed": 1,
+                            "offers": [],
+                        },
+                    ]
+                },
+            }
+        )
+        with database.session_scope() as session:
+            regular = api._latest_leaflet_record(session, "biedronka", "regular")
+            traditional = api._latest_leaflet_record(session, "biedronka", "traditional_counter")
+            self.assertEqual(regular.leaflet_id, "regular-leaflet")
+            self.assertEqual(traditional.leaflet_id, "traditional-leaflet")
+            self.assertEqual(
+                main.normalize_store_variant("lidl", "traditional_counter"),
+                "regular",
+            )
+
+    def test_latest_leaflet_uses_numeric_source_id_before_scrape_time(self) -> None:
+        for leaflet_id, generated_at in (
+            ("546357", datetime(2026, 12, 29, tzinfo=timezone.utc)),
+            ("546351", datetime(2026, 12, 30, tzinfo=timezone.utc)),
+        ):
+            database.persist_scrape_result(
+                {
+                    "generated_at_utc": generated_at.isoformat(),
+                    "stores": {
+                        "biedronka": [
+                            {
+                                "leaflet_id": leaflet_id,
+                                "pages_processed": 1,
+                                "offers": [],
+                            }
+                        ]
+                    },
+                }
+            )
+
+        with database.session_scope() as session:
+            latest = api._latest_leaflet_record(session, "biedronka")
+
+        self.assertEqual(latest.leaflet_id, "546357")
 
     def test_extract_leaflet_pages_ignores_unresolved_image_templates(self) -> None:
         session = Mock()
@@ -304,31 +507,90 @@ class ApiDataTests(unittest.TestCase):
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["items"][0]["product_name"], "8 w cenie 4 piwa")
 
-    def test_offer_search_deduplicates_across_leaflets_but_preserves_sources(self) -> None:
+    def test_offer_search_keeps_richest_duplicate_across_leaflets_and_stores(self) -> None:
         today = date.today().strftime("%d.%m.%Y")
         generated_at = datetime.now(timezone.utc)
         offers = [
-            ("older", generated_at - timedelta(days=1), None, None, "Limit 24 but. na kupon", "8 w cenie 4"),
-            ("newer", generated_at, "Różne", "butelka", "limit 24 but. na kupon", "8 w cenie 4"),
-            ("other-deal", generated_at, "Różne", "butelka", "limit 24 but. na kupon", "2+1 gratis"),
+            (
+                "newer-but-sparse",
+                generated_at + timedelta(days=1),
+                "lidl",
+                "Wszystkie piwa w butelce",
+                None,
+                None,
+                "Limit 24 but. na kupon",
+                "8 w cenie 4",
+                None,
+                None,
+            ),
+            (
+                "older-but-richer",
+                generated_at,
+                "lidl",
+                "Wszystkie piwa w butelce",
+                "Żywiec",
+                "butelka",
+                "Limit 24 but. na kupon",
+                "8 w cenie 4",
+                5.99,
+                "3,99 zł/l",
+            ),
+            (
+                "other-deal",
+                generated_at,
+                "lidl",
+                "Wszystkie piwa w puszce",
+                "Różne",
+                "puszka",
+                "Limit 24 but. na kupon",
+                "2+1 gratis",
+                None,
+                None,
+            ),
+            (
+                "same-offer-other-store",
+                generated_at,
+                "biedronka",
+                "Wszystkie piwa w butelce",
+                "Żywiec",
+                "butelka",
+                "Limit 24 but. na kupon",
+                "8 w cenie 4",
+                5.99,
+                "3,99 zł/l",
+            ),
         ]
         with database.session_scope() as session:
-            for leaflet_id, date_added, brand, pack_size, purchase_limit, mechanism in offers:
+            for (
+                leaflet_id,
+                date_added,
+                store,
+                product_name,
+                brand,
+                pack_size,
+                purchase_limit,
+                mechanism,
+                regular_price,
+                unit_price,
+            ) in offers:
                 session.add(
                     database.Leaflet(
-                        store="lidl",
+                        store=store,
                         leaflet_id=leaflet_id,
                         validity=today,
                         generated_at=date_added,
                         offers=[
                             database.Offer(
-                                product_name="Wszystkie piwa w butelce",
+                                product_name=product_name,
                                 brand=brand,
                                 category="drinks",
                                 promo_price_pln=0,
+                                regular_price_pln=regular_price,
+                                discount_percent=30 if regular_price else None,
                                 pack_size=pack_size,
+                                unit_price=unit_price,
                                 promo_mechanism=mechanism,
-                                loyalty_required="Lidl Plus",
+                                loyalty_required="Lidl Plus" if store == "lidl" else None,
                                 purchase_limit=purchase_limit,
                                 valid_dates=today,
                                 page_number=5,
@@ -340,20 +602,44 @@ class ApiDataTests(unittest.TestCase):
             session.flush()
 
             active_result = api.search_offers(
-                None, session, q="piwo", store="lidl", limit=30, offset=0
+                None, session, q="piwo", limit=30, offset=0
             )
             all_result = api.search_offers(
-                None, session, q="piwo", store="lidl", limit=30, offset=0, include_expired=True
+                None, session, q="piwo", limit=30, offset=0, include_expired=True
             )
             saved_count = session.scalar(select(func.count()).select_from(database.Offer))
 
-        self.assertEqual(active_result["total"], 2)
-        self.assertEqual(all_result["total"], 2)
-        self.assertEqual(saved_count, 3)
+        self.assertEqual(active_result["total"], 3)
+        self.assertEqual(all_result["total"], 3)
+        self.assertEqual(saved_count, 4)
         eight_for_four = next(
-            item for item in active_result["items"] if item["promo_mechanism"] == "8 w cenie 4"
+            item
+            for item in active_result["items"]
+            if item["store"] == "lidl" and item["product_name"] == "Wszystkie piwa w butelce"
         )
-        self.assertEqual(eight_for_four["leaflet_id"], "newer")
+        self.assertEqual(eight_for_four["leaflet_id"], "older-but-richer")
+        self.assertEqual(eight_for_four["brand"], "Żywiec")
+        self.assertEqual(eight_for_four["unit_price"], "3,99 zł/l")
+        self.assertEqual(
+            sum(item["product_name"] == "Wszystkie piwa w butelce" for item in active_result["items"]),
+            2,
+        )
+
+    def test_scraper_consolidates_same_name_and_price_using_richer_record(self) -> None:
+        sparse = {
+            "product_name": "Piwo",
+            "promo_price_pln": 5.0,
+            "pack_size": None,
+            "value_score": 4,
+        }
+        richer = {
+            **sparse,
+            "brand": "Brand",
+            "pack_size": "500 ml",
+            "promo_mechanism": "2+1 gratis",
+        }
+
+        self.assertEqual(main.deduplicate_items([sparse, richer]), [richer])
 
 
 if __name__ == "__main__":

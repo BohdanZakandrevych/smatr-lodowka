@@ -1,9 +1,22 @@
 import os
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Generator
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, select
+from sqlalchemy import (
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
@@ -50,11 +63,36 @@ class ApiToken(Base):
     user: Mapped[User] = relationship(back_populates="tokens")
 
 
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    key_prefix: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(100))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    user: Mapped[User] = relationship()
+
+
+class ApiUsageDaily(Base):
+    __tablename__ = "api_usage_daily"
+
+    api_key_id: Mapped[int] = mapped_column(ForeignKey("api_keys.id", ondelete="CASCADE"), primary_key=True)
+    usage_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    endpoint: Mapped[str] = mapped_column(String(200), primary_key=True)
+    status_code: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_count: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class Leaflet(Base):
     __tablename__ = "leaflets"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     store: Mapped[str] = mapped_column(String(80), index=True)
+    store_variant: Mapped[str] = mapped_column(String(40), default="regular", index=True)
     leaflet_id: Mapped[str] = mapped_column(String(120))
     source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     validity: Mapped[str | None] = mapped_column(String(160), nullable=True)
@@ -104,6 +142,12 @@ def session_scope() -> Generator[Session, None, None]:
 
 def initialize_database() -> None:
     Base.metadata.create_all(engine)
+    leaflet_columns = {column["name"] for column in inspect(engine).get_columns("leaflets")}
+    if "store_variant" not in leaflet_columns:
+        with engine.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE leaflets ADD COLUMN store_variant VARCHAR(40) NOT NULL DEFAULT 'regular'")
+            )
 
 
 def get_analyzed_leaflet_keys() -> set[tuple[str, str]]:
@@ -137,6 +181,7 @@ def persist_scrape_result(result: dict) -> int:
                     session.add(leaflet)
                     session.flush()
 
+                leaflet.store_variant = data.get("store_variant", "regular")
                 leaflet.source_url = data.get("source_url")
                 leaflet.validity = data.get("validity")
                 leaflet.pages_processed = int(data.get("pages_processed") or 0)

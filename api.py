@@ -5,22 +5,30 @@ import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Generator
+from typing import Annotated, Any, Generator
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 from starlette.staticfiles import StaticFiles
+from xml.sax.saxutils import escape
 
-from database import ApiToken, Leaflet, Offer, User, initialize_database, session_scope
+from database import ApiKey, ApiToken, ApiUsageDaily, Leaflet, Offer, User, initialize_database, session_scope
 
 
 ROOT = Path(__file__).resolve().parent
 IMAGE_DIR = Path(os.getenv("DOWNLOAD_DIR", str(ROOT / "downloaded_leaflets")))
 TOKEN_TTL_DAYS = int(os.getenv("TOKEN_TTL_DAYS", "30"))
+PUBLIC_SITE_URL = os.getenv("PUBLIC_SITE_URL", "").strip().rstrip("/")
+API_PORTAL_URL = os.getenv("API_PORTAL_URL", "").strip().rstrip("/")
+API_ENDPOINTS_URL = os.getenv("API_ENDPOINTS_URL", "").strip().rstrip("/")
+CORS_ALLOWED_ORIGINS = [origin for origin in (PUBLIC_SITE_URL, API_PORTAL_URL) if origin]
 PASSWORD_ITERATIONS = 310_000
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -38,10 +46,46 @@ def _read_boolean_setting(name: str, default: bool = False) -> bool:
 
 
 ALLOW_REGISTRATION = _read_boolean_setting("ALLOW_REGISTRATION")
+SHOW_BIEDRONKA_VARIANTS = _read_boolean_setting("SHOW_BIEDRONKA_VARIANTS")
 _VALIDITY_DATE = re.compile(r"(?<!\d)(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?(?!\d)")
 _DAY_RANGE = re.compile(r"(?<!\d)(\d{1,2})\s*[-–]\s*(\d{1,2})\.(\d{1,2})(?!\d)")
 
-app = FastAPI(title="Leaflet Offers API", version="1.0.0")
+app = FastAPI(
+    title="Promocje Skrapper API",
+    version="1.0.0",
+    servers=[{"url": API_ENDPOINTS_URL}] if API_ENDPOINTS_URL else None,
+)
+
+
+def _domain_aware_openapi() -> dict[str, Any]:
+    if app.openapi_schema is not None:
+        return app.openapi_schema
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        routes=app.routes,
+        servers=app.servers,
+    )
+    for path, path_item in schema["paths"].items():
+        if path.startswith("/api/auth/") and API_PORTAL_URL:
+            path_item["servers"] = [{"url": API_PORTAL_URL}]
+        elif path.startswith("/api/public/") and PUBLIC_SITE_URL:
+            path_item["servers"] = [{"url": PUBLIC_SITE_URL}]
+
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = _domain_aware_openapi
+
+if CORS_ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ALLOWED_ORIGINS,
+        allow_methods=["GET"],
+        allow_headers=["Authorization"],
+    )
 app.mount("/images", StaticFiles(directory=str(IMAGE_DIR), check_dir=False), name="images")
 
 
@@ -53,6 +97,10 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=256)
+
+
+class ApiKeyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
 
 
 def _password_hash(password: str) -> str:
@@ -116,6 +164,35 @@ def get_current_user(
     return token_record.user
 
 
+def get_api_key_user(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    session: Annotated[Session, Depends(get_db)],
+) -> User:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="API key required. Use Authorization: Bearer <api_key>.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    api_key = session.scalar(
+        select(ApiKey).where(
+            ApiKey.key_hash == _token_digest(credentials.credentials),
+            ApiKey.revoked_at.is_(None),
+        )
+    )
+    if api_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="API key is invalid or revoked.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    now = datetime.now(timezone.utc)
+    api_key.last_used_at = now
+    request.state.api_key_id = api_key.id
+    return api_key.user
+
+
 def _create_token(session: Session, user: User) -> dict:
     token = secrets.token_urlsafe(40)
     expires_at = datetime.now(timezone.utc) + timedelta(days=TOKEN_TTL_DAYS)
@@ -123,10 +200,48 @@ def _create_token(session: Session, user: User) -> dict:
     return {"access_token": token, "token_type": "bearer", "expires_at": expires_at}
 
 
+def _record_api_usage(api_key_id: int, endpoint: str, status_code: int) -> None:
+    today = datetime.now(timezone.utc).date()
+    values = {
+        "api_key_id": api_key_id,
+        "usage_date": today,
+        "endpoint": endpoint[:200],
+        "status_code": status_code,
+        "request_count": 1,
+    }
+    with session_scope() as session:
+        session.query(ApiUsageDaily).filter(ApiUsageDaily.usage_date < today - timedelta(days=89)).delete()
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+        else:
+            raise RuntimeError(f"API usage counters do not support database dialect {dialect}.")
+        statement = insert(ApiUsageDaily).values(**values)
+        statement = statement.on_conflict_do_update(
+            index_elements=["api_key_id", "usage_date", "endpoint", "status_code"],
+            set_={"request_count": ApiUsageDaily.request_count + 1},
+        )
+        session.execute(statement)
+
+
+@app.middleware("http")
+async def track_api_usage(request: Request, call_next):
+    response = await call_next(request)
+    api_key_id = getattr(request.state, "api_key_id", None)
+    if api_key_id is not None:
+        route = request.scope.get("route")
+        endpoint = getattr(route, "path", request.url.path)
+        _record_api_usage(api_key_id, endpoint, response.status_code)
+    return response
+
+
 def _serialize_offer(offer: Offer, leaflet: Leaflet) -> dict:
     return {
         "id": offer.id,
         "store": leaflet.store,
+        "store_variant": leaflet.store_variant,
         "leaflet_id": leaflet.leaflet_id,
         "validity": leaflet.validity,
         "generated_at": leaflet.generated_at,
@@ -190,47 +305,44 @@ def _normalized_offer_text(value: str | None) -> str:
     return re.sub(r"\s*([-–])\s*", r"\1", normalized)
 
 
-def _offer_duplicate_signature(offer: Offer, leaflet: Leaflet) -> tuple[tuple, tuple]:
-    brand = _normalized_offer_text(offer.brand)
-    if brand in {"różne", "rozne", "różne marki", "various"}:
-        brand = ""
-    core = (
+def _offer_duplicate_signature(offer: Offer, leaflet: Leaflet) -> tuple:
+    return (
         _normalized_offer_text(leaflet.store),
         _normalized_offer_text(offer.product_name),
-        _normalized_offer_text(offer.category),
         round(float(offer.promo_price_pln), 2),
-        round(float(offer.regular_price_pln), 2) if offer.regular_price_pln is not None else None,
-        offer.discount_percent,
-        _normalized_offer_text(offer.promo_mechanism),
-        _normalized_offer_text(offer.loyalty_required),
     )
+
+
+def _offer_information_score(offer: Offer, leaflet: Leaflet) -> int:
+    brand = _normalized_offer_text(offer.brand)
+    if brand in {"różne", "rozne", "różne marki", "various"}:
+        brand = None
     details = (
         brand,
-        _normalized_offer_text(offer.pack_size),
-        _normalized_offer_text(offer.unit_price),
-        _normalized_offer_text(offer.purchase_limit),
-        _normalized_offer_text(offer.valid_dates or leaflet.validity),
+        offer.category,
+        offer.regular_price_pln,
+        offer.discount_percent,
+        offer.pack_size,
+        offer.unit_price,
+        offer.promo_mechanism,
+        offer.loyalty_required,
+        offer.purchase_limit,
+        offer.valid_dates or leaflet.validity,
+        offer.notes,
     )
-    return core, details
+    return sum(value is not None and bool(str(value).strip()) for value in details)
 
 
 def _deduplicate_search_rows(rows: list[tuple[Offer, Leaflet]]) -> list[tuple[Offer, Leaflet]]:
-    seen: dict[tuple, list[tuple]] = {}
-    unique = []
+    selected: dict[tuple, tuple[Offer, Leaflet]] = {}
     for offer, leaflet in rows:
-        core, details = _offer_duplicate_signature(offer, leaflet)
-        previous_details = seen.setdefault(core, [])
-        if any(
-            all(
-                not old_value or not new_value or old_value == new_value
-                for old_value, new_value in zip(old, details)
-            )
-            for old in previous_details
+        signature = _offer_duplicate_signature(offer, leaflet)
+        previous = selected.get(signature)
+        if previous is None or _offer_information_score(offer, leaflet) > _offer_information_score(
+            *previous
         ):
-            continue
-        previous_details.append(details)
-        unique.append((offer, leaflet))
-    return unique
+            selected[signature] = (offer, leaflet)
+    return list(selected.values())
 
 
 def _validity_intervals(value: str | None, today: date) -> list[tuple[date, date]]:
@@ -318,6 +430,7 @@ def _serialize_leaflet(leaflet: Leaflet) -> dict:
     local_pages.sort(key=lambda page: page["number"])
     return {
         "store": leaflet.store,
+        "store_variant": leaflet.store_variant,
         "leaflet_id": leaflet.leaflet_id,
         "source_url": leaflet.source_url,
         "validity": leaflet.validity,
@@ -335,7 +448,7 @@ def startup() -> None:
     initialize_database()
 
 
-@app.get("/api/health")
+@app.get("/api/health", include_in_schema=False)
 def health() -> dict:
     return {"status": "ok"}
 
@@ -376,27 +489,232 @@ def current_user(user: Annotated[User, Depends(get_current_user)]) -> dict:
     return {"id": user.id, "email": user.email}
 
 
-@app.get("/api/stores")
-def stores(
-    _: Annotated[User, Depends(get_current_user)],
+@app.post("/api/auth/api-keys", status_code=status.HTTP_201_CREATED)
+def create_api_key(
+    payload: ApiKeyRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db)],
+) -> dict:
+    key_name = payload.name.strip()
+    if not key_name:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="API key name cannot be blank.")
+    key = f"lo_{secrets.token_urlsafe(36)}"
+    record = ApiKey(
+        key_hash=_token_digest(key),
+        key_prefix=key[:12],
+        name=key_name,
+        user_id=user.id,
+    )
+    session.add(record)
+    session.flush()
+    return {
+        "id": record.id,
+        "name": record.name,
+        "api_key": key,
+        "key_prefix": record.key_prefix,
+        "created_at": record.created_at,
+    }
+
+
+@app.get("/api/auth/api-keys")
+def list_api_keys(
+    user: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_db)],
 ) -> list[dict]:
-    names = session.scalars(select(Leaflet.store).distinct().order_by(Leaflet.store)).all()
-    return [{"name": name} for name in names]
+    records = session.scalars(
+        select(ApiKey)
+        .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+        .order_by(ApiKey.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": record.id,
+            "name": record.name,
+            "key_prefix": record.key_prefix,
+            "created_at": record.created_at,
+            "last_used_at": record.last_used_at,
+        }
+        for record in records
+    ]
+
+
+@app.delete("/api/auth/api-keys/{api_key_id}", status_code=status.HTTP_204_NO_CONTENT)
+def revoke_api_key(
+    api_key_id: int,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db)],
+) -> None:
+    record = session.scalar(
+        select(ApiKey).where(ApiKey.id == api_key_id, ApiKey.user_id == user.id)
+    )
+    if record is None or record.revoked_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found.")
+    record.revoked_at = datetime.now(timezone.utc)
+
+
+@app.get("/api/auth/usage")
+def api_usage(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db)],
+) -> dict:
+    start_date = datetime.now(timezone.utc).date() - timedelta(days=89)
+    rows = session.execute(
+        select(ApiUsageDaily.usage_date, ApiUsageDaily.endpoint, ApiUsageDaily.status_code, ApiUsageDaily.request_count)
+        .join(ApiKey, ApiUsageDaily.api_key_id == ApiKey.id)
+        .where(ApiKey.user_id == user.id, ApiUsageDaily.usage_date >= start_date)
+    ).all()
+    by_day: dict[date, int] = {}
+    by_endpoint: dict[str, int] = {}
+    by_status: dict[int, int] = {}
+    total = 0
+    for usage_date, endpoint, code, count in rows:
+        by_day[usage_date] = by_day.get(usage_date, 0) + count
+        by_endpoint[endpoint] = by_endpoint.get(endpoint, 0) + count
+        by_status[code] = by_status.get(code, 0) + count
+        total += count
+    days = [
+        {
+            "date": (start_date + timedelta(days=day)).isoformat(),
+            "requests": by_day.get(start_date + timedelta(days=day), 0),
+        }
+        for day in range(90)
+    ]
+    return {
+        "total_requests": total,
+        "days": days,
+        "by_endpoint": [
+            {"endpoint": endpoint, "requests": count}
+            for endpoint, count in sorted(by_endpoint.items(), key=lambda item: (-item[1], item[0]))
+        ],
+        "by_status": [
+            {"status_code": code, "requests": count}
+            for code, count in sorted(by_status.items())
+        ],
+    }
+
+
+@app.get("/api/stores")
+def stores(
+    _: Annotated[User, Depends(get_api_key_user)],
+    session: Annotated[Session, Depends(get_db)],
+) -> list[dict]:
+    rows = session.execute(
+        select(Leaflet.store, Leaflet.store_variant).distinct().order_by(Leaflet.store, Leaflet.store_variant)
+    ).all()
+    return [{"name": name, "variants": [variant for variant in variants]} for name, variants in _group_store_variants(rows)]
+
+
+def _group_store_variants(rows):
+    grouped: dict[str, set[str]] = {}
+    for store, variant in rows:
+        grouped.setdefault(store, set()).add(variant or "regular")
+    return [(store, sorted(variants)) for store, variants in sorted(grouped.items())]
+
+
+@app.get("/api/public/stores")
+def public_stores(session: Annotated[Session, Depends(get_db)]) -> list[dict]:
+    rows = session.execute(
+        select(Leaflet.store, Leaflet.store_variant).distinct().order_by(Leaflet.store, Leaflet.store_variant)
+    ).all()
+    return [{"name": name, "variants": variants} for name, variants in _group_store_variants(rows)]
+
+
+@app.get("/api/public/config")
+def public_config() -> dict:
+    return {
+        "show_biedronka_variants": SHOW_BIEDRONKA_VARIANTS,
+        "public_site_url": PUBLIC_SITE_URL or None,
+        "api_portal_url": API_PORTAL_URL or None,
+        "api_endpoints_url": API_ENDPOINTS_URL or None,
+    }
+
+
+def _public_site_origin(request: Request) -> str:
+    if PUBLIC_SITE_URL:
+        return PUBLIC_SITE_URL
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme).split(",", 1)[0].strip()
+    host = request.headers.get("host", request.url.netloc)
+    return f"{scheme}://{host}".rstrip("/")
+
+
+@app.get("/robots.txt", response_class=PlainTextResponse, include_in_schema=False)
+def robots_txt(request: Request) -> PlainTextResponse:
+    origin = _public_site_origin(request)
+    return PlainTextResponse(
+        f"User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /images/\nSitemap: {origin}/sitemap.xml\n"
+    )
+
+
+@app.get("/sitemap.xml", include_in_schema=False)
+def sitemap_xml(request: Request) -> Response:
+    site_origin = PUBLIC_SITE_URL or _public_site_origin(request)
+    portal_origin = API_PORTAL_URL or site_origin
+    locations = [
+        (site_origin, path)
+        for path in ("/", "/leaflets", "/search")
+    ] + [
+        (portal_origin, path)
+        for path in ("/api-guide", "/api-access")
+    ]
+    urls = "".join(
+        f"<url><loc>{escape(origin + path)}</loc></url>"
+        for origin, path in locations
+    )
+    document = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"{urls}</urlset>"
+    )
+    return Response(content=document, media_type="application/xml")
+
+
+@app.get("/api/public/categories")
+def public_categories(session: Annotated[Session, Depends(get_db)]) -> list[str]:
+    return session.scalars(select(Offer.category).distinct().order_by(Offer.category)).all()
 
 
 @app.get("/api/stores/{store}/latest")
 def latest_leaflet(
     store: str,
-    _: Annotated[User, Depends(get_current_user)],
+    _: Annotated[User, Depends(get_api_key_user)],
     session: Annotated[Session, Depends(get_db)],
+    store_variant: str | None = None,
 ) -> dict:
-    leaflet = session.scalar(
-        select(Leaflet)
-        .where(func.lower(Leaflet.store) == store.lower())
-        .order_by(Leaflet.generated_at.desc(), Leaflet.id.desc())
-        .limit(1)
-    )
+    leaflet = _latest_leaflet_record(session, store, store_variant)
+    if leaflet is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No leaflet found for this store.")
+    return _serialize_leaflet(leaflet)
+
+
+def _latest_leaflet_record(
+    session: Session, store: str, store_variant: str | None = None
+) -> Leaflet | None:
+    query = select(Leaflet).where(func.lower(Leaflet.store) == store.lower())
+    if store_variant:
+        query = query.where(Leaflet.store_variant == store_variant)
+    leaflets = session.scalars(
+        query.order_by(Leaflet.generated_at.desc(), Leaflet.id.desc())
+    ).all()
+    if not leaflets:
+        return None
+
+    numeric_leaflets = [
+        (int(leaflet.leaflet_id), leaflet)
+        for leaflet in leaflets
+        if leaflet.leaflet_id.isascii() and leaflet.leaflet_id.isdecimal()
+    ]
+    if numeric_leaflets:
+        return max(numeric_leaflets, key=lambda item: (item[0], item[1].generated_at, item[1].id))[1]
+    return leaflets[0]
+
+
+@app.get("/api/public/stores/{store}/latest")
+def public_latest_leaflet(
+    store: str,
+    session: Annotated[Session, Depends(get_db)],
+    store_variant: str | None = None,
+) -> dict:
+    leaflet = _latest_leaflet_record(session, store, store_variant)
     if leaflet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No leaflet found for this store.")
     return _serialize_leaflet(leaflet)
@@ -407,13 +725,9 @@ def _latest_store_offers(
     session: Session,
     category: str | None = None,
     q: str | None = None,
+    store_variant: str | None = None,
 ) -> dict:
-    leaflet = session.scalar(
-        select(Leaflet)
-        .where(func.lower(Leaflet.store) == store.lower())
-        .order_by(Leaflet.generated_at.desc(), Leaflet.id.desc())
-        .limit(1)
-    )
+    leaflet = _latest_leaflet_record(session, store, store_variant)
     if leaflet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No leaflet found for this store.")
     query = select(Offer).where(Offer.leaflet_pk == leaflet.id)
@@ -424,6 +738,7 @@ def _latest_store_offers(
     offers = session.scalars(query.order_by(Offer.value_score.desc(), Offer.product_name)).all()
     return {
         "store": leaflet.store,
+        "store_variant": leaflet.store_variant,
         "leaflet_id": leaflet.leaflet_id,
         "validity": leaflet.validity,
         "items": [_serialize_offer(offer, leaflet) for offer in offers],
@@ -434,35 +749,76 @@ def _latest_store_offers(
 @app.get("/api/stores/{store}/latest/offers")
 def latest_store_offers(
     store: str,
-    _: Annotated[User, Depends(get_current_user)],
+    _: Annotated[User, Depends(get_api_key_user)],
     session: Annotated[Session, Depends(get_db)],
     category: str | None = None,
     q: str | None = None,
+    store_variant: str | None = None,
 ) -> dict:
-    return _latest_store_offers(store, session, category, q)
+    return _latest_store_offers(store, session, category, q, store_variant)
 
 
 @app.get("/api/offers/latest")
 def latest_offers(
-    _: Annotated[User, Depends(get_current_user)],
+    _: Annotated[User, Depends(get_api_key_user)],
     session: Annotated[Session, Depends(get_db)],
     store: str,
     category: str | None = None,
     q: str | None = None,
+    store_variant: str | None = None,
 ) -> dict:
-    return _latest_store_offers(store, session, category, q)
+    return _latest_store_offers(store, session, category, q, store_variant)
+
+
+@app.get("/api/public/offers/latest")
+def public_latest_offers(
+    session: Annotated[Session, Depends(get_db)],
+    store: str,
+    category: str | None = None,
+    q: str | None = None,
+    store_variant: str | None = None,
+) -> dict:
+    return _latest_store_offers(store, session, category, q, store_variant)
 
 
 @app.get("/api/offers")
 def search_offers(
-    _: Annotated[User, Depends(get_current_user)],
+    _: Annotated[User, Depends(get_api_key_user)],
     session: Annotated[Session, Depends(get_db)],
     q: str | None = None,
     store: str | None = None,
     category: str | None = None,
+    store_variant: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
     include_expired: bool = False,
+) -> dict:
+    return _search_offers(session, q, store, category, store_variant, limit, offset, include_expired)
+
+
+@app.get("/api/public/offers")
+def public_search_offers(
+    session: Annotated[Session, Depends(get_db)],
+    q: str | None = None,
+    store: str | None = None,
+    category: str | None = None,
+    store_variant: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    include_expired: bool = False,
+) -> dict:
+    return _search_offers(session, q, store, category, store_variant, limit, offset, include_expired)
+
+
+def _search_offers(
+    session: Session,
+    q: str | None,
+    store: str | None,
+    category: str | None,
+    store_variant: str | None,
+    limit: int,
+    offset: int,
+    include_expired: bool,
 ) -> dict:
     query = select(Offer, Leaflet).join(Leaflet, Offer.leaflet_pk == Leaflet.id)
     filters = []
@@ -472,6 +828,8 @@ def search_offers(
         filters.append(func.lower(Leaflet.store) == store.lower())
     if category:
         filters.append(func.lower(Offer.category) == category.lower())
+    if store_variant:
+        filters.append(Leaflet.store_variant == store_variant)
     if filters:
         query = query.where(*filters)
     ordered_query = query.order_by(
@@ -492,7 +850,40 @@ def search_offers(
 
 @app.get("/api/categories")
 def categories(
-    _: Annotated[User, Depends(get_current_user)],
+    _: Annotated[User, Depends(get_api_key_user)],
     session: Annotated[Session, Depends(get_db)],
 ) -> list[str]:
     return session.scalars(select(Offer.category).distinct().order_by(Offer.category)).all()
+
+
+@app.get("/api/store-variants")
+def store_variants(
+    _: Annotated[User, Depends(get_api_key_user)],
+    session: Annotated[Session, Depends(get_db)],
+    store: str,
+) -> list[dict]:
+    return _get_store_variants(session, store)
+
+
+@app.get("/api/public/store-variants")
+def public_store_variants(
+    session: Annotated[Session, Depends(get_db)],
+    store: str,
+) -> list[dict]:
+    return _get_store_variants(session, store)
+
+
+def _get_store_variants(session: Session, store: str) -> list[dict]:
+    variants = session.scalars(
+        select(Leaflet.store_variant)
+        .where(func.lower(Leaflet.store) == store.lower())
+        .distinct()
+        .order_by(Leaflet.store_variant)
+    ).all()
+    return [
+        {
+            "value": value,
+            "label": "Lada Tradycyjna" if value == "traditional_counter" else "Regular store",
+        }
+        for value in variants
+    ]

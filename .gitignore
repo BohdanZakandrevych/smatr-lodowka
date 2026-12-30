@@ -1,0 +1,44 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Python bytecode, virtual environments, and test/cache output
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Python packaging and build output
+build/
+dist/
+*.egg-info/
+
+# Frontend dependencies and generated output
+node_modules/
+frontend/dist/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Downloaded leaflet scans and local database files
+/downloaded_leaflets/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local logs and operating-system files
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/

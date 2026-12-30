@@ -1,0 +1,152 @@
+import os
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Generator
+
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, select
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+
+
+database_url = os.getenv("DATABASE_URL")
+if database_url:
+    engine = create_engine(database_url, pool_pre_ping=True)
+else:
+    engine = create_engine(
+        URL.create(
+            "postgresql+psycopg",
+            username=os.getenv("POSTGRES_USER", "offers"),
+            password=os.getenv("POSTGRES_PASSWORD", "offers"),
+            host=os.getenv("POSTGRES_HOST", "localhost"),
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "offers"),
+        ),
+        pool_pre_ping=True,
+    )
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    tokens: Mapped[list["ApiToken"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+
+
+class ApiToken(Base):
+    __tablename__ = "api_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    user: Mapped[User] = relationship(back_populates="tokens")
+
+
+class Leaflet(Base):
+    __tablename__ = "leaflets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store: Mapped[str] = mapped_column(String(80), index=True)
+    leaflet_id: Mapped[str] = mapped_column(String(120))
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    validity: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    pages_processed: Mapped[int] = mapped_column(Integer, default=0)
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    models_used: Mapped[str] = mapped_column(Text, default="")
+    offers: Mapped[list["Offer"]] = relationship(back_populates="leaflet", cascade="all, delete-orphan")
+
+    __table_args__ = (UniqueConstraint("store", "leaflet_id", name="uq_leaflet_store_id"),)
+
+
+class Offer(Base):
+    __tablename__ = "offers"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    leaflet_pk: Mapped[int] = mapped_column(ForeignKey("leaflets.id", ondelete="CASCADE"), index=True)
+    product_name: Mapped[str] = mapped_column(Text)
+    brand: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    category: Mapped[str] = mapped_column(String(120), index=True)
+    promo_price_pln: Mapped[float] = mapped_column(Float)
+    regular_price_pln: Mapped[float | None] = mapped_column(Float, nullable=True)
+    discount_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pack_size: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    unit_price: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    promo_mechanism: Mapped[str | None] = mapped_column(Text, nullable=True)
+    loyalty_required: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    purchase_limit: Mapped[str | None] = mapped_column(Text, nullable=True)
+    valid_dates: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    page_number: Mapped[int] = mapped_column(Integer, index=True)
+    value_score: Mapped[int] = mapped_column(Integer)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    leaflet: Mapped[Leaflet] = relationship(back_populates="offers")
+
+
+@contextmanager
+def session_scope() -> Generator[Session, None, None]:
+    session = SessionLocal()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def initialize_database() -> None:
+    Base.metadata.create_all(engine)
+
+
+def get_analyzed_leaflet_keys() -> set[tuple[str, str]]:
+    with session_scope() as session:
+        rows = session.execute(select(Leaflet.store, Leaflet.leaflet_id)).all()
+    return {(store.strip().lower(), str(leaflet_id)) for store, leaflet_id in rows}
+
+
+def persist_scrape_result(result: dict) -> int:
+    generated_at = datetime.fromisoformat(result["generated_at_utc"])
+    if generated_at.tzinfo is None:
+        generated_at = generated_at.replace(tzinfo=timezone.utc)
+    models_used = ", ".join(result.get("models_used", []))
+    saved = 0
+
+    with session_scope() as session:
+        for store, leaflets in result.get("stores", {}).items():
+            for data in leaflets:
+                leaflet = session.scalar(
+                    select(Leaflet).where(
+                        Leaflet.store == store,
+                        Leaflet.leaflet_id == str(data["leaflet_id"]),
+                    )
+                )
+                if leaflet is None:
+                    leaflet = Leaflet(
+                        store=store,
+                        leaflet_id=str(data["leaflet_id"]),
+                        generated_at=generated_at,
+                    )
+                    session.add(leaflet)
+                    session.flush()
+
+                leaflet.source_url = data.get("source_url")
+                leaflet.validity = data.get("validity")
+                leaflet.pages_processed = int(data.get("pages_processed") or 0)
+                leaflet.generated_at = generated_at
+                leaflet.models_used = models_used
+                leaflet.offers.clear()
+                leaflet.offers.extend(
+                    Offer(**offer)
+                    for offer in data.get("offers", [])
+                )
+                saved += len(data.get("offers", []))
+
+    return saved

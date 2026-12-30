@@ -3,6 +3,7 @@ import hmac
 import os
 import re
 import secrets
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Generator
@@ -13,9 +14,8 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.elements import ColumnElement
 from starlette.staticfiles import StaticFiles
 from xml.sax.saxutils import escape
 
@@ -30,6 +30,28 @@ API_PORTAL_URL = os.getenv("API_PORTAL_URL", "").strip().rstrip("/")
 API_ENDPOINTS_URL = os.getenv("API_ENDPOINTS_URL", "").strip().rstrip("/")
 CORS_ALLOWED_ORIGINS = [origin for origin in (PUBLIC_SITE_URL, API_PORTAL_URL) if origin]
 PASSWORD_ITERATIONS = 310_000
+_SEARCH_STOPWORDS = {"do", "i", "na", "od", "oraz", "w", "we", "z", "ze"}
+_SEARCH_SYNONYM_GROUPS = (
+    {
+        "noga",
+        "nogi",
+        "noge",
+        "nogach",
+        "nogami",
+        "udko",
+        "udka",
+        "udek",
+        "udo",
+        "uda",
+        "udzie",
+        "podudzie",
+        "podudzia",
+        "podudzi",
+        "cwiartka",
+        "cwiartki",
+        "cwiartke",
+    },
+)
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -263,30 +285,152 @@ def _serialize_offer(offer: Offer, leaflet: Leaflet) -> dict:
     }
 
 
-def _offer_search_filter(query: str) -> ColumnElement[bool]:
-    terms = [query]
-    stem = _polish_search_stem(query)
-    if stem and stem.casefold() != query.casefold():
-        terms.append(stem)
+def _normalize_search_text(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(character for character in decomposed if not unicodedata.combining(character))
 
-    fields = (
-        Offer.product_name,
-        Offer.brand,
-        Offer.category,
-        Offer.pack_size,
-        Offer.unit_price,
-        Offer.promo_mechanism,
-        Offer.loyalty_required,
-        Offer.purchase_limit,
-        Offer.valid_dates,
-        Offer.notes,
-        cast(Offer.promo_price_pln, String),
-        cast(Offer.regular_price_pln, String),
-        cast(Offer.discount_percent, String),
-        cast(Offer.page_number, String),
-        cast(Offer.value_score, String),
+
+def _search_tokens(value: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", _normalize_search_text(value))
+
+
+def _search_word_forms(word: str) -> set[str]:
+    forms = {word}
+    stem = _polish_search_stem(word)
+    if stem:
+        forms.add(stem)
+    return forms
+
+
+def _max_search_typos(left: str, right: str) -> int:
+    longest = max(len(left), len(right))
+    if longest < 4:
+        return 0
+    return 1 if longest <= 7 else 2
+
+
+def _within_search_edit_distance(left: str, right: str, maximum: int) -> bool:
+    if abs(len(left) - len(right)) > maximum:
+        return False
+    if left == right:
+        return True
+
+    previous_previous: list[int] | None = None
+    previous = list(range(len(right) + 1))
+    for row_index, left_character in enumerate(left, start=1):
+        current = [row_index] + [0] * len(right)
+        row_minimum = current[0]
+        for column_index, right_character in enumerate(right, start=1):
+            current[column_index] = min(
+                previous[column_index] + 1,
+                current[column_index - 1] + 1,
+                previous[column_index - 1] + (left_character != right_character),
+            )
+            if (
+                previous_previous is not None
+                and row_index > 1
+                and column_index > 1
+                and left_character == right[column_index - 2]
+                and left[row_index - 2] == right_character
+            ):
+                current[column_index] = min(
+                    current[column_index],
+                    previous_previous[column_index - 2] + 1,
+                )
+            row_minimum = min(row_minimum, current[column_index])
+        if row_minimum > maximum:
+            return False
+        previous_previous, previous = previous, current
+    return previous[-1] <= maximum
+
+
+def _search_query_forms(token: str) -> tuple[set[str], set[str]]:
+    typo_sources = _search_word_forms(token)
+    forms = set(typo_sources)
+    for group in _SEARCH_SYNONYM_GROUPS:
+        if any(
+            _within_search_edit_distance(
+                token,
+                synonym,
+                _max_search_typos(token, synonym),
+            )
+            for synonym in group
+        ):
+            for synonym in group:
+                forms.update(_search_word_forms(synonym))
+    return forms, typo_sources
+
+
+def _offer_search_forms(offer: Offer, leaflet: Leaflet) -> set[str]:
+    values = (
+        leaflet.store,
+        leaflet.leaflet_id,
+        leaflet.validity,
+        offer.product_name,
+        offer.brand,
+        offer.category,
+        offer.pack_size,
+        offer.unit_price,
+        offer.promo_mechanism,
+        offer.loyalty_required,
+        offer.purchase_limit,
+        offer.valid_dates,
+        offer.notes,
+        str(offer.promo_price_pln),
+        str(offer.regular_price_pln or ""),
+        str(offer.discount_percent or ""),
+        str(offer.page_number),
+        str(offer.value_score),
     )
-    return or_(*(field.ilike(f"%{term}%") for term in terms for field in fields))
+    forms: set[str] = set()
+    for value in values:
+        for token in _search_tokens(value or ""):
+            forms.update(_search_word_forms(token))
+    return forms
+
+
+def _filter_search_rows(
+    query: str,
+    rows: list[tuple[Offer, Leaflet]],
+) -> list[tuple[Offer, Leaflet]]:
+    tokens = _search_tokens(query)
+    if len(tokens) > 1:
+        tokens = [token for token in tokens if token not in _SEARCH_STOPWORDS]
+    if not tokens:
+        return []
+
+    query_groups = [_search_query_forms(token) for token in tokens]
+    row_forms = [_offer_search_forms(offer, leaflet) for offer, leaflet in rows]
+    vocabulary = set().union(*row_forms) if row_forms else set()
+    matched_groups: list[set[str]] = []
+
+    vocabulary_by_length: dict[int, set[str]] = {}
+    for word in vocabulary:
+        vocabulary_by_length.setdefault(len(word), set()).add(word)
+
+    for forms, typo_sources in query_groups:
+        matches = forms & vocabulary
+        for source in typo_sources:
+            maximum = _max_search_typos(source, source)
+            if not maximum:
+                continue
+            for length in range(max(4, len(source) - maximum), len(source) + maximum + 1):
+                for candidate in vocabulary_by_length.get(length, ()):
+                    if _within_search_edit_distance(
+                        source,
+                        candidate,
+                        _max_search_typos(source, candidate),
+                    ):
+                        matches.add(candidate)
+        if not matches:
+            return []
+        matched_groups.append(matches)
+
+    return [
+        row
+        for row, forms in zip(rows, row_forms)
+        if all(forms & matches for matches in matched_groups)
+    ]
 
 
 def _polish_search_stem(query: str) -> str | None:
@@ -733,9 +877,12 @@ def _latest_store_offers(
     query = select(Offer).where(Offer.leaflet_pk == leaflet.id)
     if category:
         query = query.where(func.lower(Offer.category) == category.lower())
-    if q:
-        query = query.where(_offer_search_filter(q))
     offers = session.scalars(query.order_by(Offer.value_score.desc(), Offer.product_name)).all()
+    if q:
+        offers = [
+            offer
+            for offer, _ in _filter_search_rows(q, [(offer, leaflet) for offer in offers])
+        ]
     return {
         "store": leaflet.store,
         "store_variant": leaflet.store_variant,
@@ -822,8 +969,6 @@ def _search_offers(
 ) -> dict:
     query = select(Offer, Leaflet).join(Leaflet, Offer.leaflet_pk == Leaflet.id)
     filters = []
-    if q:
-        filters.append(_offer_search_filter(q))
     if store:
         filters.append(func.lower(Leaflet.store) == store.lower())
     if category:
@@ -836,6 +981,8 @@ def _search_offers(
         Leaflet.generated_at.desc(), Offer.value_score.desc(), Offer.product_name
     )
     rows = session.execute(ordered_query).all()
+    if q:
+        rows = _filter_search_rows(q, rows)
     if not include_expired:
         current_date = datetime.now(timezone.utc).date()
         rows = [

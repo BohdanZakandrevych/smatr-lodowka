@@ -279,11 +279,18 @@ class ApiDataTests(unittest.TestCase):
         )
 
         with database.session_scope() as session:
-            stored = session.scalars(
-                select(database.Offer).where(api._offer_search_filter("Lidl Plus"))
-            ).one()
-            self.assertEqual(stored.product_name, "Test milk")
+            stored = session.scalar(select(database.Offer))
             leaflet = session.scalar(select(database.Leaflet))
+            search_result = api.search_offers(
+                None,
+                session,
+                q="lidl plus",
+                limit=30,
+                offset=0,
+                include_expired=True,
+            )
+            self.assertEqual(search_result["total"], 1)
+            self.assertEqual(stored.product_name, "Test milk")
             self.assertEqual(leaflet.store, "lidl")
             self.assertEqual(leaflet.store_variant, "regular")
             self.assertEqual(len(leaflet.offers), 1)
@@ -506,6 +513,96 @@ class ApiDataTests(unittest.TestCase):
 
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["items"][0]["product_name"], "8 w cenie 4 piwa")
+
+    def test_search_matches_chicken_leg_synonyms_across_phrase_tokens(self) -> None:
+        today = date.today().strftime("%d.%m.%Y")
+        with database.session_scope() as session:
+            session.add(
+                database.Leaflet(
+                    store="biedronka",
+                    leaflet_id="chicken-leg-search",
+                    validity=today,
+                    generated_at=datetime.now(timezone.utc),
+                    offers=[
+                        database.Offer(
+                            product_name="Świeże udo lub podudzie z kurczaka",
+                            category="meat",
+                            promo_price_pln=7.99,
+                            valid_dates=today,
+                            page_number=40,
+                            value_score=7,
+                        ),
+                        database.Offer(
+                            product_name="Filet z piersi kurczaka",
+                            category="meat",
+                            promo_price_pln=15.99,
+                            valid_dates=today,
+                            page_number=41,
+                            value_score=7,
+                        ),
+                    ],
+                )
+            )
+            session.flush()
+
+            result = api.public_search_offers(
+                session, q="noga z kurczaka", limit=30, offset=0
+            )
+            typo_result = api.public_search_offers(
+                session, q="kurczka noag", limit=30, offset=0
+            )
+            latest_result = api._latest_store_offers(
+                "biedronka", session, q="kurczka noag"
+            )
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(
+            result["items"][0]["product_name"],
+            "Świeże udo lub podudzie z kurczaka",
+        )
+        self.assertEqual(typo_result["total"], 1)
+        self.assertEqual(
+            typo_result["items"][0]["product_name"],
+            "Świeże udo lub podudzie z kurczaka",
+        )
+        self.assertEqual(latest_result["total"], 1)
+        self.assertEqual(
+            latest_result["items"][0]["product_name"],
+            "Świeże udo lub podudzie z kurczaka",
+        )
+
+    def test_search_ignores_diacritics_and_matches_small_typos(self) -> None:
+        today = date.today().strftime("%d.%m.%Y")
+        with database.session_scope() as session:
+            session.add(
+                database.Leaflet(
+                    store="biedronka",
+                    leaflet_id="diacritic-search",
+                    validity=today,
+                    generated_at=datetime.now(timezone.utc),
+                    offers=[
+                        database.Offer(
+                            product_name="Świeża ćwiartka z kurczaka",
+                            category="meat",
+                            promo_price_pln=4.99,
+                            valid_dates=today,
+                            page_number=41,
+                            value_score=8,
+                        )
+                    ],
+                )
+            )
+            session.flush()
+
+            result = api.public_search_offers(
+                session, q="cwiartka kurczka", limit=30, offset=0
+            )
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(
+            result["items"][0]["product_name"],
+            "Świeża ćwiartka z kurczaka",
+        )
 
     def test_offer_search_keeps_richest_duplicate_across_leaflets_and_stores(self) -> None:
         today = date.today().strftime("%d.%m.%Y")

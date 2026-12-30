@@ -430,7 +430,7 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
           <article className="api-reference-card">
             <h3>Filters</h3>
             <ul>
-              <li><code>q</code> — text across product, brand, and promotion details; common Polish inflections are matched.</li>
+              <li><code>q</code> — words can be in any order; Polish accents, common inflections, minor spelling mistakes, and supported product synonyms are matched.</li>
               <li><code>store</code>, <code>category</code> — narrow results.</li>
               <li><code>limit</code> — 1–100 (default 50); <code>offset</code> — default 0.</li>
               <li><code>include_expired=true</code> — include expired or undated promotions.</li>
@@ -501,7 +501,7 @@ function SearchPage({ stores, categories, showStoreVariants }) {
       </div>
       <div className="search-filters">
         <label className="search-wide">Search products, brands, categories, or promotion
-          <input type="search" value={query} onChange={updateFilter(setQuery)} placeholder="e.g. milk, Lidl Plus, meat…" />
+          <input type="search" value={query} onChange={updateFilter(setQuery)} placeholder="e.g. milk, kurczka, Lidl Plus…" />
         </label>
         <label>Store
           <select value={store} onChange={updateFilter(setStore)}>

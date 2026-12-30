@@ -38,6 +38,8 @@ docker exec prod-reverse-proxy-1 nginx -t
 docker exec prod-reverse-proxy-1 nginx -s reload
 ```
 
+This configures the app-facing HTTP proxy only. If HTTPS terminates in a separate Nginx container, its existing port-443 virtual host must also recognize all three names and forward them to the app-facing proxy while preserving `Host` and `X-Forwarded-Proto`. For this server's HTTPS proxy, add `api.promocjeskrapper.bozbase.com` and `endpoints.promocjeskrapper.bozbase.com` to the existing `server_name promocjeskrapper.bozbase.com;` block that forwards to `wireguard:18080`. Make sure the certificate served by that block is valid for all three hostnames. Otherwise, the catch-all HTTPS block may close unknown-host requests, which browsers report as a connection reset. Validate and reload the HTTPS proxy container as well.
+
 Deploy with the base and server Compose files together for every Compose command:
 
 ```bash
@@ -104,7 +106,7 @@ The web viewer uses anonymous, read-only `/api/public/...` routes on the public 
 - `GET /api/stores/{store}/latest/offers?category=meat` — latest store offers, optionally filtered by category, variant, or `q`.
 - `GET /api/offers/latest?store=lidl&category=meat` — same latest-offers query by store.
 - `GET /api/offers?q=milk&store=lidl&category=dairy&limit=30&offset=0` — API-key protected paginated search across currently valid offers by default. Search consolidates offers with the same store, normalized name, and promotional price, returning the copy with the most populated details. Source offers remain available in their leaflets. Set `include_expired=true` to include expired or undated legacy offers.
-- Search also matches common Polish inflections, so `piwo` finds offer text containing `piwa`, `piwem`, or `piwie`.
+- Search matches query words in any order, ignores Polish diacritics, and tolerates small spelling mistakes. Common Polish inflections are matched, so `piwo` finds `piwa`; chicken-leg terms such as `noga`, `udo`, `udko`, and `podudzie` are treated as related search terms.
 - `GET /api/store-variants?store=biedronka` — API-key protected store variants.
 - `GET /api/auth/config` — reports whether registration is enabled.
 - `POST /api/auth/api-keys`, `GET /api/auth/api-keys`, `DELETE /api/auth/api-keys/{id}` — account-token protected key management.

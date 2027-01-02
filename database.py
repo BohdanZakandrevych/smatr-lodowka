@@ -112,7 +112,8 @@ class Offer(Base):
     product_name: Mapped[str] = mapped_column(Text)
     brand: Mapped[str | None] = mapped_column(String(250), nullable=True)
     category: Mapped[str] = mapped_column(String(120), index=True)
-    promo_price_pln: Mapped[float] = mapped_column(Float)
+    subcategory: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
+    promo_price_pln: Mapped[float | None] = mapped_column(Float, nullable=True)
     regular_price_pln: Mapped[float | None] = mapped_column(Float, nullable=True)
     discount_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pack_size: Mapped[str | None] = mapped_column(String(250), nullable=True)
@@ -148,6 +149,31 @@ def initialize_database() -> None:
             connection.execute(
                 text("ALTER TABLE leaflets ADD COLUMN store_variant VARCHAR(40) NOT NULL DEFAULT 'regular'")
             )
+
+    offer_columns = {column["name"]: column for column in inspect(engine).get_columns("offers")}
+    with engine.begin() as connection:
+        if "subcategory" not in offer_columns:
+            connection.execute(text("ALTER TABLE offers ADD COLUMN subcategory VARCHAR(160)"))
+        if engine.dialect.name == "postgresql" and not offer_columns["promo_price_pln"]["nullable"]:
+            connection.execute(text("ALTER TABLE offers ALTER COLUMN promo_price_pln DROP NOT NULL"))
+        connection.execute(
+            text(
+                "UPDATE offers SET subcategory = 'Legacy: ' || category "
+                "WHERE subcategory IS NULL OR trim(subcategory) = ''"
+            )
+        )
+        connection.execute(
+            text(
+                "UPDATE offers SET valid_dates = ("
+                "SELECT leaflets.validity FROM leaflets WHERE leaflets.id = offers.leaflet_pk"
+                ") WHERE (valid_dates IS NULL OR trim(valid_dates) = '') "
+                "AND EXISTS (SELECT 1 FROM leaflets WHERE leaflets.id = offers.leaflet_pk "
+                "AND leaflets.validity IS NOT NULL AND trim(leaflets.validity) <> '')"
+            )
+        )
+        connection.execute(
+            text("UPDATE offers SET promo_price_pln = NULL WHERE promo_price_pln = 0")
+        )
 
 
 def get_analyzed_leaflet_keys() -> set[tuple[str, str]]:
@@ -188,10 +214,17 @@ def persist_scrape_result(result: dict) -> int:
                 leaflet.generated_at = generated_at
                 leaflet.models_used = models_used
                 leaflet.offers.clear()
-                leaflet.offers.extend(
-                    Offer(**offer)
-                    for offer in data.get("offers", [])
-                )
+                offers = []
+                for offer in data.get("offers", []):
+                    offer_data = dict(offer)
+                    offer_data["subcategory"] = offer_data.get("subcategory") or (
+                        f"Legacy: {offer_data['category']}" if offer_data.get("category") else "Legacy"
+                    )
+                    offer_data["valid_dates"] = offer_data.get("valid_dates") or data.get("validity")
+                    if offer_data.get("promo_price_pln") == 0:
+                        offer_data["promo_price_pln"] = None
+                    offers.append(Offer(**offer_data))
+                leaflet.offers.extend(offers)
                 saved += len(data.get("offers", []))
 
     return saved

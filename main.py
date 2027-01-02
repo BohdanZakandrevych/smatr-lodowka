@@ -22,7 +22,7 @@ from database import get_analyzed_leaflet_keys, initialize_database, persist_scr
 # ---------------------------------------------------------------------------
 MODEL_ID = "gemini-3.5-flash-lite"
 MODEL_IDS = (MODEL_ID, "gemini-3.6-flash", "gemini-3.1-flash-lite")
-BATCH_SIZE = 10
+BATCH_SIZE = int(os.getenv("SCRAPER_BATCH_SIZE", "5"))
 MAX_INLINE_BYTES = 18 * 1024 * 1024  # Stay safely under the 20 MB inline request limit
 MAX_LEAFLETS_PER_STORE = 3  # Adjust to crawl more/fewer active leaflets per store
 IMAGE_SUFFIXES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
@@ -52,7 +52,19 @@ class PromoItem(BaseModel):
     category: str = Field(
         description="Category, e.g. meat, dairy, fruit_veg, bakery, drinks, pantry, household, electronics, clothing, other."
     )
-    promo_price_pln: float = Field(description="Promotional price in PLN.")
+    subcategory: str = Field(
+        description=(
+            "AI-assigned product subcategory such as milk, cheese, poultry, beer, or vegetables. "
+            "If it cannot be identified, use 'Legacy: <category>'."
+        )
+    )
+    promo_price_pln: Optional[float] = Field(
+        default=None,
+        description=(
+            "Promotional price per product in PLN only when clearly printed or exactly calculable. "
+            "Use null, never 0, when a multi-buy deal does not make the per-product price clear."
+        ),
+    )
     regular_price_pln: Optional[float] = Field(
         default=None, description="Previous/regular price in PLN before discount, if shown."
     )
@@ -330,10 +342,12 @@ def analyze_batch(
             "For Biedronka only, classify this leaflet as `traditional_counter` only when page 1 "
             "explicitly identifies it as `lada tradycyjna`; otherwise use `regular`. "
             "Do not infer the traditional-counter type from products or offers. "
-            "Extract the most valuable product deals on sale from every page shown below. "
+            "Extract every identifiable product deal from every page shown below; do not omit lower-value offers. "
             "Focus on real discounts, multi-buy promos (1+1 gratis, 2+1, etc.), staple foods, "
             "loyalty-app deals (Moja Biedronka, Lidl Plus, Kaufland Card), and strong non-food bargains. "
             "Read unit prices, pack sizes, purchase limits, and validity dates accurately. "
+            "Never invent a price. For unclear multi-buy math, use null for promo_price_pln, explain the deal in "
+            "promo_mechanism, and retain the printed terms in notes. "
             "Set `page_number` using the label preceding each image. "
             "If a page is only a banner/recipe/info with no priced items, skip it."
         )
@@ -392,7 +406,9 @@ def deduplicate_items(items: list[dict]) -> list[dict]:
     for item in items:
         key = (
             " ".join(item["product_name"].casefold().split()),
-            round(float(item["promo_price_pln"]), 2),
+            round(float(item["promo_price_pln"]), 2)
+            if item.get("promo_price_pln") is not None
+            else None,
         )
         previous = selected.get(key)
         if previous is None or _scraped_offer_information_score(item) > _scraped_offer_information_score(
@@ -400,7 +416,13 @@ def deduplicate_items(items: list[dict]) -> list[dict]:
         ):
             selected[key] = item
     unique = list(selected.values())
-    unique.sort(key=lambda x: (-x.get("value_score", 0), x["promo_price_pln"]))
+    unique.sort(
+        key=lambda x: (
+            -x.get("value_score", 0),
+            x.get("promo_price_pln") is None,
+            x.get("promo_price_pln") or float("inf"),
+        )
+    )
     return unique
 
 
@@ -434,12 +456,25 @@ def normalize_store_variant(store: str, value: str | None) -> str:
     return "regular"
 
 
+def _batches_with_cover_page(pages: list, batch_size: int):
+    cover_pages = [page for page in pages if page[0] == 1]
+    other_pages = [page for page in pages if page[0] != 1]
+    if cover_pages:
+        yield cover_pages
+    yield from chunk_pages(other_pages, batch_size)
+
+
 # ---------------------------------------------------------------------------
 # Main Pipeline
 # ---------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="Collect Polish supermarket leaflets and extract deals via Gemini.")
-    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="Pages per Gemini request (default: 10).")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=BATCH_SIZE,
+        help=f"Pages per Gemini request after the cover page (default: {BATCH_SIZE}).",
+    )
     parser.add_argument(
         "--max-leaflets",
         type=int,
@@ -464,6 +499,8 @@ def main():
     args = parser.parse_args()
     if args.max_leaflets < 1:
         parser.error("--max-leaflets must be at least 1")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least 1")
 
     load_dotenv(Path(__file__).with_name(".env"))
 
@@ -496,7 +533,9 @@ def main():
                 print(f"  Leaflet '{leaflet_name}': {len(pages)} pages")
                 items, validity = [], None
                 store_variant = "regular"
-                for batch_idx, batch in enumerate(chunk_pages(pages, args.batch_size), start=1):
+                for batch_idx, batch in enumerate(
+                    _batches_with_cover_page(pages, args.batch_size), start=1
+                ):
                     print(f"    -> Batch {batch_idx}: pages {batch[0][0]}-{batch[-1][0]}")
                     parsed, batch_models = analyze_batch(client, store, leaflet_name, batch)
                     models_used.update(batch_models)
@@ -562,7 +601,9 @@ def main():
                 leaflet_dir = args.download_dir / store / leaflet_id
                 numbered_urls = list(enumerate(page_urls, start=1))
 
-                for batch_idx, url_batch in enumerate(chunk_pages(numbered_urls, args.batch_size), start=1):
+                for batch_idx, url_batch in enumerate(
+                    _batches_with_cover_page(numbered_urls, args.batch_size), start=1
+                ):
                     downloaded_batch: list[tuple[int, bytes, str]] = []
                     for page_num, img_url in url_batch:
                         try:

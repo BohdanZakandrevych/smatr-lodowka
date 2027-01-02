@@ -49,6 +49,35 @@ class ApiDataTests(unittest.TestCase):
         self.assertIn("store_variant", columns)
         legacy_engine.dispose()
 
+    def test_database_initialization_adds_subcategory_and_migrates_zero_price(self) -> None:
+        with database.session_scope() as session:
+            session.add(
+                database.Leaflet(
+                    store="lidl",
+                    leaflet_id="legacy-category",
+                    validity="01.01-02.01",
+                    generated_at=datetime.now(timezone.utc),
+                    offers=[
+                        database.Offer(
+                            product_name="Legacy multi-buy",
+                            category="drinks",
+                            promo_price_pln=0,
+                            page_number=1,
+                            value_score=5,
+                        )
+                    ],
+                )
+            )
+            session.flush()
+            offer_id = session.scalar(select(database.Offer.id))
+
+        database.initialize_database()
+        with database.session_scope() as session:
+            offer = session.get(database.Offer, offer_id)
+            self.assertEqual(offer.subcategory, "Legacy: drinks")
+            self.assertIsNone(offer.promo_price_pln)
+            self.assertEqual(offer.valid_dates, "01.01-02.01")
+
     def test_password_hash_and_bearer_token_authentication(self) -> None:
         password_hash = api._password_hash("correct horse battery")
         self.assertTrue(api._verify_password("correct horse battery", password_hash))
@@ -138,10 +167,18 @@ class ApiDataTests(unittest.TestCase):
         protected = schema["paths"]["/api/offers"]["get"]
         public = schema["paths"]["/api/public/offers"]["get"]
         public_config = schema["paths"]["/api/public/config"]["get"]
+        public_tree = schema["paths"]["/api/public/category-tree"]["get"]
+        protected_tree = schema["paths"]["/api/category-tree"]["get"]
+        public_leaflet = schema["paths"]["/api/public/leaflets/{leaflet_id}/offers"]["get"]
+        protected_leaflet = schema["paths"]["/api/leaflets/{leaflet_id}/offers"]["get"]
 
         self.assertIn("security", protected)
         self.assertNotIn("security", public)
         self.assertNotIn("security", public_config)
+        self.assertNotIn("security", public_tree)
+        self.assertIn("security", protected_tree)
+        self.assertNotIn("security", public_leaflet)
+        self.assertIn("security", protected_leaflet)
 
     def test_openapi_routes_use_their_assigned_domain_hosts(self) -> None:
         previous_schema = api.app.openapi_schema
@@ -604,6 +641,112 @@ class ApiDataTests(unittest.TestCase):
             "Świeża ćwiartka z kurczaka",
         )
 
+    def test_category_tree_and_multiple_category_filters(self) -> None:
+        today = date.today().strftime("%d.%m.%Y")
+        with database.session_scope() as session:
+            session.add_all(
+                [
+                    database.Leaflet(
+                        store="lidl",
+                        leaflet_id="milk",
+                        validity=today,
+                        generated_at=datetime.now(timezone.utc),
+                        offers=[
+                            database.Offer(
+                                product_name="Milk",
+                                category="dairy",
+                                subcategory="milk",
+                                promo_price_pln=3.0,
+                                valid_dates=today,
+                                page_number=1,
+                                value_score=5,
+                            )
+                        ],
+                    ),
+                    database.Leaflet(
+                        store="kaufland",
+                        leaflet_id="cheese",
+                        validity=today,
+                        generated_at=datetime.now(timezone.utc),
+                        offers=[
+                            database.Offer(
+                                product_name="Cheese",
+                                category="dairy",
+                                subcategory="cheese",
+                                promo_price_pln=4.0,
+                                valid_dates=today,
+                                page_number=1,
+                                value_score=5,
+                            )
+                        ],
+                    ),
+                ]
+            )
+            session.flush()
+
+            tree = api.public_category_tree(session)
+            result = api.public_search_offers(
+                session,
+                limit=30,
+                offset=0,
+                include_expired=True,
+                category_filter=["dairy::milk", "dairy::cheese"],
+            )
+            parent_result = api.public_search_offers(
+                session,
+                limit=30,
+                offset=0,
+                include_expired=True,
+                category_filter=["dairy::"],
+            )
+
+        dairy = next(item for item in tree if item["category"] == "dairy")
+        self.assertIn("milk", dairy["subcategories"])
+        self.assertIn("cheese", dairy["subcategories"])
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(parent_result["total"], 2)
+
+    def test_search_can_sort_by_promotion_validity(self) -> None:
+        today = date.today()
+        later = today + timedelta(days=2)
+        earlier = today + timedelta(days=1)
+        generated_at = datetime.now(timezone.utc)
+        with database.session_scope() as session:
+            for name, valid_date in (("Later offer", later), ("Earlier offer", earlier)):
+                date_text = valid_date.strftime("%d.%m.%Y")
+                session.add(
+                    database.Leaflet(
+                        store="lidl",
+                        leaflet_id=name,
+                        validity=date_text,
+                        generated_at=generated_at,
+                        offers=[
+                            database.Offer(
+                                product_name=name,
+                                category="dairy",
+                                subcategory="milk",
+                                promo_price_pln=2.0,
+                                valid_dates=date_text,
+                                page_number=1,
+                                value_score=5,
+                            )
+                        ],
+                    )
+                )
+            session.flush()
+            result = api.public_search_offers(
+                session,
+                limit=30,
+                offset=0,
+                include_expired=True,
+                sort_by="validity_asc",
+            )
+
+        self.assertEqual(
+            [item["product_name"] for item in result["items"]],
+            ["Earlier offer", "Later offer"],
+        )
+
     def test_offer_search_keeps_richest_duplicate_across_leaflets_and_stores(self) -> None:
         today = date.today().strftime("%d.%m.%Y")
         generated_at = datetime.now(timezone.utc)
@@ -737,6 +880,69 @@ class ApiDataTests(unittest.TestCase):
         }
 
         self.assertEqual(main.deduplicate_items([sparse, richer]), [richer])
+
+    def test_scraper_preserves_unknown_multi_buy_price_as_null(self) -> None:
+        item = main.PromoItem(
+            product_name="10+10 piw",
+            category="drinks",
+            subcategory="beer",
+            promo_price_pln=None,
+            promo_mechanism="10+10",
+            page_number=1,
+            value_score=5,
+        )
+
+        deduplicated = main.deduplicate_items([item.model_dump()])
+
+        self.assertIsNone(deduplicated[0]["promo_price_pln"])
+        self.assertEqual(deduplicated[0]["promo_mechanism"], "10+10")
+
+    def test_scraper_keeps_cover_page_first_and_splits_remaining_pages_by_batch(self) -> None:
+        pages = [(page, b"page", "image/jpeg") for page in range(1, 13)]
+
+        batches = list(main._batches_with_cover_page(pages, 5))
+
+        self.assertEqual([[page[0] for page in batch] for batch in batches], [
+            [1],
+            [2, 3, 4, 5, 6],
+            [7, 8, 9, 10, 11],
+            [12],
+        ])
+
+    def test_leaflet_id_endpoint_returns_full_leaflet_and_rejects_ambiguous_ids(self) -> None:
+        with database.session_scope() as session:
+            session.add_all(
+                [
+                    database.Leaflet(
+                        store=store,
+                        leaflet_id="shared-id",
+                        validity="01.01-02.01",
+                        generated_at=datetime.now(timezone.utc),
+                        offers=[
+                            database.Offer(
+                                product_name=f"Offer from {store}",
+                                category="dairy",
+                                subcategory="milk",
+                                promo_price_pln=3.0,
+                                page_number=1,
+                                value_score=5,
+                            )
+                        ],
+                    )
+                    for store in ("lidl", "biedronka")
+                ]
+            )
+            session.flush()
+
+            with self.assertRaises(HTTPException) as error:
+                api._leaflet_by_id(session, "shared-id", None)
+            self.assertEqual(error.exception.status_code, 409)
+
+            leaflet = api._leaflet_by_id(session, "shared-id", "lidl")
+            result = api._serialize_leaflet(leaflet)
+
+        self.assertEqual(result["leaflet_id"], "shared-id")
+        self.assertEqual([offer["product_name"] for offer in result["offers"]], ["Offer from lidl"])
 
 
 if __name__ == "__main__":

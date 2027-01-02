@@ -5,6 +5,8 @@ from pathlib import Path
 
 ENVIRONMENT_KEYS = (
     "GEMINI_API_KEY",
+    "SCRAPER_BATCH_SIZE",
+    "TZ",
     "POSTGRES_HOST",
     "POSTGRES_PORT",
     "POSTGRES_DB",

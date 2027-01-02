@@ -8,6 +8,7 @@ const storeLabels = { biedronka: "Biedronka", lidl: "Lidl", kaufland: "Kaufland"
 const fields = [
   ["brand", "Brand"],
   ["category", "Category"],
+  ["subcategory", "Subcategory"],
   ["pack_size", "Pack size"],
   ["unit_price", "Unit price"],
   ["promo_mechanism", "Promotion"],
@@ -75,7 +76,7 @@ function OfferCard({ offer, showVariantLabel = false }) {
       </div>
       <div className="price-row">
         <strong className="price">
-          {typeof offer.promo_price_pln === "number" ? money.format(offer.promo_price_pln) : "—"}
+          {typeof offer.promo_price_pln === "number" ? money.format(offer.promo_price_pln) : "Price not specified"}
         </strong>
         {offer.regular_price_pln != null && (
           <span className="regular">Regular {money.format(Number(offer.regular_price_pln))}</span>
@@ -428,12 +429,22 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
             <p>Returns leaflet metadata, page image URLs, and offers grouped by their page numbers.</p>
           </article>
           <article className="api-reference-card">
+            <h3>Leaflet by ID</h3>
+            <p><code>{"GET /api/public/leaflets/{leaflet_id}/offers?store=biedronka"}</code></p>
+            <p>Returns every analyzed offer and page image for a specific leaflet number. The protected equivalent is <code>{"GET /api/leaflets/{leaflet_id}/offers?store=biedronka"}</code>. Provide the store when IDs overlap.</p>
+          </article>
+          <article className="api-reference-card">
+            <h3>Category hierarchy</h3>
+            <p><code>GET /api/public/category-tree</code> returns AI-assigned parent categories and their subcategories. Filter across any number of category/subcategory pairs by repeating <code>category_filter=parent::child</code>; old <code>category</code> filters remain supported.</p>
+          </article>
+          <article className="api-reference-card">
             <h3>Filters</h3>
             <ul>
               <li><code>q</code> — words can be in any order; Polish accents, common inflections, minor spelling mistakes, and supported product synonyms are matched.</li>
               <li><code>store</code>, <code>category</code> — narrow results.</li>
               <li><code>limit</code> — 1–100 (default 50); <code>offset</code> — default 0.</li>
               <li><code>include_expired=true</code> — include expired or undated promotions.</li>
+              <li><code>sort_by</code> — <code>newest</code>, <code>value</code>, <code>validity_asc</code>, or <code>validity_desc</code>.</li>
               <li><code>store_variant</code> — optional Biedronka magazine filter; API support remains available if viewer controls are hidden.</li>
             </ul>
           </article>
@@ -465,8 +476,9 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
 function SearchPage({ stores, categories, showStoreVariants }) {
   const [query, setQuery] = useState("");
   const [store, setStore] = useState("");
-  const [category, setCategory] = useState("");
+  const [categoryFilters, setCategoryFilters] = useState([]);
   const [storeVariant, setStoreVariant] = useState("");
+  const [sortBy, setSortBy] = useState("newest");
   const [includeExpired, setIncludeExpired] = useState(false);
   const [result, setResult] = useState({ items: [], total: 0 });
   const [offset, setOffset] = useState(0);
@@ -476,15 +488,16 @@ function SearchPage({ stores, categories, showStoreVariants }) {
     const params = new URLSearchParams({ limit: "30", offset: String(offset) });
     if (query.trim()) params.set("q", query.trim());
     if (store) params.set("store", store);
-    if (category) params.set("category", category);
+    categoryFilters.forEach((selection) => params.append("category_filter", selection));
     if (storeVariant) params.set("store_variant", storeVariant);
+    params.set("sort_by", sortBy);
     if (includeExpired) params.set("include_expired", "true");
     let active = true;
     api(`/api/public/offers?${params}`, {}, false)
       .then((data) => { if (active) { setResult(data); setError(""); } })
       .catch((requestError) => { if (active) setError(requestError.message); });
     return () => { active = false; };
-  }, [query, store, category, storeVariant, includeExpired, offset]);
+  }, [query, store, categoryFilters, storeVariant, sortBy, includeExpired, offset]);
 
   function updateFilter(setter) {
     return (event) => {
@@ -509,12 +522,58 @@ function SearchPage({ stores, categories, showStoreVariants }) {
             {stores.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
           </select>
         </label>
-        <label>Category
-          <select value={category} onChange={updateFilter(setCategory)}>
-            <option value="">All categories</option>
-            {categories.map((item) => <option key={item} value={item}>{item}</option>)}
+        <label>Sort offers
+          <select value={sortBy} onChange={updateFilter(setSortBy)}>
+            <option value="newest">Newest magazines</option>
+            <option value="value">Best value score</option>
+            <option value="validity_asc">Promotion date (earliest first)</option>
+            <option value="validity_desc">Promotion date (latest first)</option>
           </select>
         </label>
+        {categories.length > 0 && <details className="category-filter-tree">
+          <summary>Categories{subcategoryFilterLabel(categoryFilters)}</summary>
+          <div className="category-filter-groups">
+            {categories.map((group) => {
+              const parentSelection = `${group.category}::`;
+              return <fieldset key={group.category}>
+                <legend>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={categoryFilters.includes(parentSelection)}
+                      onChange={() => {
+                        setCategoryFilters((current) => categoryFilters.includes(parentSelection)
+                          ? current.filter((value) => value !== parentSelection)
+                          : [...current.filter((value) => !value.startsWith(`${group.category}::`)), parentSelection]);
+                        setOffset(0);
+                      }}
+                    />
+                    {group.category}
+                  </label>
+                </legend>
+                {group.subcategories.map((subcategory) => {
+                  const selection = `${group.category}::${subcategory}`;
+                  return <label className="subcategory-option" key={selection}>
+                    <input
+                      type="checkbox"
+                      checked={categoryFilters.includes(selection)}
+                      onChange={() => {
+                        setCategoryFilters((current) => {
+                          const withoutParent = current.filter((value) => value !== parentSelection);
+                          return withoutParent.includes(selection)
+                            ? withoutParent.filter((value) => value !== selection)
+                            : [...withoutParent, selection];
+                        });
+                        setOffset(0);
+                      }}
+                    />
+                    {subcategory}
+                  </label>;
+                })}
+              </fieldset>;
+            })}
+          </div>
+        </details>}
         {showStoreVariants && <label>Leaflet type
           <select value={storeVariant} onChange={(event) => { setStoreVariant(event.target.value); setOffset(0); }}>
             <option value="">All leaflet types</option>
@@ -542,6 +601,10 @@ function SearchPage({ stores, categories, showStoreVariants }) {
       </div>
     </section>
   );
+}
+
+function subcategoryFilterLabel(filters) {
+  return filters.length ? ` · ${filters.length} selected` : "";
 }
 
 function LeafletPage({ stores, showStoreVariants }) {
@@ -655,14 +718,14 @@ function App() {
     const viewerData = isSearch || isLeaflets
       ? Promise.all([
         api("/api/public/stores", {}, false),
-        api("/api/public/categories", {}, false),
+        api("/api/public/category-tree", {}, false),
       ])
       : Promise.resolve([[], []]);
     Promise.all([viewerData, api("/api/public/config", {}, false)])
-      .then(([[storeData, categoryData], config]) => {
+      .then(([[storeData, categoryTree], config]) => {
         if (!active) return;
         setStores(storeData);
-        setCategories(categoryData);
+        setCategories(categoryTree);
         setShowStoreVariants(config.show_biedronka_variants === true);
         setSiteBaseURL(config.public_site_url || window.location.origin);
         setApiPortalBaseURL(config.api_portal_url || window.location.origin);

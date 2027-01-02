@@ -6,7 +6,7 @@ import secrets
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Generator
+from typing import Annotated, Any, Generator, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +14,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 from starlette.staticfiles import StaticFiles
 from xml.sax.saxutils import escape
@@ -270,6 +270,7 @@ def _serialize_offer(offer: Offer, leaflet: Leaflet) -> dict:
         "product_name": offer.product_name,
         "brand": offer.brand,
         "category": offer.category,
+        "subcategory": offer.subcategory,
         "promo_price_pln": offer.promo_price_pln,
         "regular_price_pln": offer.regular_price_pln,
         "discount_percent": offer.discount_percent,
@@ -453,7 +454,7 @@ def _offer_duplicate_signature(offer: Offer, leaflet: Leaflet) -> tuple:
     return (
         _normalized_offer_text(leaflet.store),
         _normalized_offer_text(offer.product_name),
-        round(float(offer.promo_price_pln), 2),
+        round(float(offer.promo_price_pln), 2) if offer.promo_price_pln is not None else None,
     )
 
 
@@ -817,6 +818,34 @@ def public_categories(session: Annotated[Session, Depends(get_db)]) -> list[str]
     return session.scalars(select(Offer.category).distinct().order_by(Offer.category)).all()
 
 
+def _category_tree(session: Session) -> list[dict]:
+    pairs = session.execute(
+        select(Offer.category, Offer.subcategory)
+        .distinct()
+        .order_by(Offer.category, Offer.subcategory)
+    ).all()
+    tree: dict[str, set[str]] = {}
+    for category, subcategory in pairs:
+        tree.setdefault(category, set()).add(subcategory or f"Legacy: {category}")
+    return [
+        {"category": category, "subcategories": sorted(subcategories, key=str.casefold)}
+        for category, subcategories in sorted(tree.items(), key=lambda item: item[0].casefold())
+    ]
+
+
+@app.get("/api/category-tree")
+def category_tree(
+    _: Annotated[User, Depends(get_api_key_user)],
+    session: Annotated[Session, Depends(get_db)],
+) -> list[dict]:
+    return _category_tree(session)
+
+
+@app.get("/api/public/category-tree")
+def public_category_tree(session: Annotated[Session, Depends(get_db)]) -> list[dict]:
+    return _category_tree(session)
+
+
 @app.get("/api/stores/{store}/latest")
 def latest_leaflet(
     store: str,
@@ -862,6 +891,59 @@ def public_latest_leaflet(
     if leaflet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No leaflet found for this store.")
     return _serialize_leaflet(leaflet)
+
+
+def _leaflet_by_id(session: Session, leaflet_id: str, store: str | None) -> Leaflet:
+    query = select(Leaflet).where(Leaflet.leaflet_id == leaflet_id)
+    if store:
+        query = query.where(func.lower(Leaflet.store) == store.casefold())
+    leaflets = session.scalars(query.order_by(Leaflet.generated_at.desc())).all()
+    if not leaflets:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Leaflet not found.")
+    if len(leaflets) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This leaflet ID exists for multiple stores; provide the store query parameter.",
+        )
+    return leaflets[0]
+
+
+@app.get("/api/stores/{store}/leaflets/{leaflet_id}/offers")
+def api_leaflet_offers_by_id(
+    store: str,
+    leaflet_id: str,
+    _: Annotated[User, Depends(get_api_key_user)],
+    session: Annotated[Session, Depends(get_db)],
+) -> dict:
+    return _serialize_leaflet(_leaflet_by_id(session, leaflet_id, store))
+
+
+@app.get("/api/leaflets/{leaflet_id}/offers")
+def api_leaflet_offers_by_id_unscoped(
+    leaflet_id: str,
+    _: Annotated[User, Depends(get_api_key_user)],
+    session: Annotated[Session, Depends(get_db)],
+    store: str | None = None,
+) -> dict:
+    return _serialize_leaflet(_leaflet_by_id(session, leaflet_id, store))
+
+
+@app.get("/api/public/stores/{store}/leaflets/{leaflet_id}/offers")
+def public_leaflet_offers_by_id(
+    store: str,
+    leaflet_id: str,
+    session: Annotated[Session, Depends(get_db)],
+) -> dict:
+    return _serialize_leaflet(_leaflet_by_id(session, leaflet_id, store))
+
+
+@app.get("/api/public/leaflets/{leaflet_id}/offers")
+def public_leaflet_offers_by_id_unscoped(
+    leaflet_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    store: str | None = None,
+) -> dict:
+    return _serialize_leaflet(_leaflet_by_id(session, leaflet_id, store))
 
 
 def _latest_store_offers(
@@ -939,8 +1021,21 @@ def search_offers(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
     include_expired: bool = False,
+    category_filter: Annotated[list[str] | None, Query()] = None,
+    sort_by: Literal["newest", "value", "validity_asc", "validity_desc"] = "newest",
 ) -> dict:
-    return _search_offers(session, q, store, category, store_variant, limit, offset, include_expired)
+    return _search_offers(
+        session,
+        q,
+        store,
+        category,
+        store_variant,
+        limit,
+        offset,
+        include_expired,
+        category_filter,
+        sort_by,
+    )
 
 
 @app.get("/api/public/offers")
@@ -953,8 +1048,21 @@ def public_search_offers(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
     include_expired: bool = False,
+    category_filter: Annotated[list[str] | None, Query()] = None,
+    sort_by: Literal["newest", "value", "validity_asc", "validity_desc"] = "newest",
 ) -> dict:
-    return _search_offers(session, q, store, category, store_variant, limit, offset, include_expired)
+    return _search_offers(
+        session,
+        q,
+        store,
+        category,
+        store_variant,
+        limit,
+        offset,
+        include_expired,
+        category_filter,
+        sort_by,
+    )
 
 
 def _search_offers(
@@ -966,6 +1074,8 @@ def _search_offers(
     limit: int,
     offset: int,
     include_expired: bool,
+    category_filters: list[str] | None = None,
+    sort_by: str = "newest",
 ) -> dict:
     query = select(Offer, Leaflet).join(Leaflet, Offer.leaflet_pk == Leaflet.id)
     filters = []
@@ -973,6 +1083,32 @@ def _search_offers(
         filters.append(func.lower(Leaflet.store) == store.lower())
     if category:
         filters.append(func.lower(Offer.category) == category.lower())
+    parsed_categories = []
+    for selection in category_filters or []:
+        parent, separator, child = selection.partition("::")
+        if not parent.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="category_filter must contain a category name.",
+            )
+        if separator and child:
+            parsed_categories.append((parent.strip(), child.strip()))
+        elif not child:
+            parsed_categories.append((parent.strip(), None))
+    if parsed_categories:
+        filters.append(
+            or_(
+                *(
+                    (func.lower(Offer.category) == parent.casefold())
+                    if child is None
+                    else and_(
+                        func.lower(Offer.category) == parent.casefold(),
+                        func.lower(Offer.subcategory) == child.casefold(),
+                    )
+                    for parent, child in parsed_categories
+                )
+            )
+        )
     if store_variant:
         filters.append(Leaflet.store_variant == store_variant)
     if filters:
@@ -990,6 +1126,27 @@ def _search_offers(
             if _is_current_promotion(row[0], row[1], current_date)
         ]
     unique_rows = _deduplicate_search_rows(rows)
+    if sort_by in {"validity_asc", "validity_desc"}:
+        current_date = datetime.now(timezone.utc).date()
+
+        def validity_sort_key(row: tuple[Offer, Leaflet]) -> tuple[bool, int, str]:
+            offer, leaflet = row
+            intervals = _validity_intervals(offer.valid_dates or leaflet.validity, current_date)
+            if not intervals:
+                return (True, 0, offer.product_name.casefold())
+            start, end = min(
+                intervals,
+                key=lambda interval: (
+                    0 if interval[0] <= current_date <= interval[1] else 1,
+                    abs((interval[0] - current_date).days),
+                ),
+            )
+            ordinal = start.toordinal()
+            return (False, -ordinal if sort_by == "validity_desc" else ordinal, offer.product_name.casefold())
+
+        unique_rows.sort(key=validity_sort_key)
+    elif sort_by == "value":
+        unique_rows.sort(key=lambda row: row[0].value_score, reverse=True)
     total = len(unique_rows)
     rows = unique_rows[offset : offset + limit]
     return {"items": [_serialize_offer(offer, leaflet) for offer, leaflet in rows], "total": total}

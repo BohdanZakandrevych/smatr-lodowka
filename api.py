@@ -74,6 +74,21 @@ ALLOW_REGISTRATION = _read_boolean_setting("ALLOW_REGISTRATION")
 SHOW_BIEDRONKA_VARIANTS = _read_boolean_setting("SHOW_BIEDRONKA_VARIANTS")
 _VALIDITY_DATE = re.compile(r"(?<!\d)(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?(?!\d)")
 _DAY_RANGE = re.compile(r"(?<!\d)(\d{1,2})\s*[-–]\s*(\d{1,2})\.(\d{1,2})(?!\d)")
+_BUY_FREE_DEAL = re.compile(
+    r"(?<!\d)(\d+)\s*\+\s*(\d+)\s*(?:szt(?:uk)?\.?\s*)?(?:gratis|free)\b",
+    re.IGNORECASE,
+)
+_SECOND_ITEM_DISCOUNT = re.compile(
+    r"\b(?:drugi|second|2(?:nd)?)(?:\s+(?:produkt|item))?\b"
+    r".*?(?:[-−–]\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*(?:taniej|off)\b)",
+    re.IGNORECASE,
+)
+_NTH_ITEM_FIXED_PRICE = re.compile(
+    r"\b(?P<ordinal>trzeci|third|3(?:rd)?|drugi|second|2(?:nd)?)"
+    r"(?:\s+(?:produkt|item|szt(?:uka|uk)?\.?))?\s*"
+    r"(?:za|for)\s*(?P<price>\d+(?:[.,]\d{1,2})?)\s*(?:zł|zl|pln)\b",
+    re.IGNORECASE,
+)
 
 app = FastAPI(
     title="Promocje Skrapper API",
@@ -290,16 +305,36 @@ def _serialize_offer(offer: Offer, leaflet: Leaflet) -> dict:
 
 
 def _effective_discount_percent(offer: Offer) -> int | None:
-    if offer.discount_percent is not None:
-        return offer.discount_percent
-
-    match = re.search(
-        r"(?<!\d)(\d+)\s*\+\s*(\d+)\s*(?:szt(?:uk)?\.?\s*)?(?:gratis|free)\b",
-        offer.promo_mechanism or "",
-        re.IGNORECASE,
-    )
+    mechanism = offer.promo_mechanism or ""
+    match = _BUY_FREE_DEAL.search(mechanism)
     if not match:
-        return None
+        match = _SECOND_ITEM_DISCOUNT.search(mechanism)
+        if match:
+            percentage = int(match.group(1) or match.group(2))
+            if percentage > 100:
+                return None
+            effective_percentage = round(percentage / 2)
+            if re.search(r"\b(?:tańsz\w*|cheaper)\b", mechanism, re.IGNORECASE):
+                extracted_percentage = offer.discount_percent
+                if extracted_percentage is None:
+                    return None
+                if extracted_percentage not in {percentage, effective_percentage}:
+                    return extracted_percentage
+            return effective_percentage
+
+        match = _NTH_ITEM_FIXED_PRICE.search(mechanism)
+        if match:
+            ordinal = match.group("ordinal").casefold()
+            quantity = 3 if ordinal in {"trzeci", "third", "3", "3rd"} else 2
+            regular_price = offer.regular_price_pln
+            special_price = float(match.group("price").replace(",", "."))
+            if regular_price is None or regular_price <= 0 or special_price >= regular_price:
+                return None
+            return round(
+                (regular_price - special_price) * 100 / (regular_price * quantity)
+            )
+
+        return offer.discount_percent
 
     paid_quantity, free_quantity = (int(value) for value in match.groups())
     total_quantity = paid_quantity + free_quantity

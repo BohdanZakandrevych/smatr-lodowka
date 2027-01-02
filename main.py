@@ -71,8 +71,10 @@ class PromoItem(BaseModel):
     discount_percent: Optional[int] = Field(
         default=None,
         description=(
-            "Explicit discount percentage if shown (e.g. 50 for -50%); leave null if absent. "
-            "The API derives an equivalent per-item percentage for explicit free-item deals."
+            "Effective average percentage saved per item across the required bundle, when determinable. "
+            "Do not copy a percentage that applies only to one discounted item: for an equal-price pair, "
+            "the second item -80% means 40% average. For a cheaper-of-two deal, calculate using both "
+            "regular prices if visible; otherwise leave null. Keep the printed terms in promo_mechanism."
         ),
     )
     pack_size: Optional[str] = Field(
@@ -349,6 +351,10 @@ def analyze_batch(
             "Extract every identifiable product deal from every page shown below; do not omit lower-value offers. "
             "Focus on real discounts, multi-buy promos (1+1 gratis, 2+1, etc.), staple foods, "
             "loyalty-app deals (Moja Biedronka, Lidl Plus, Kaufland Card), and strong non-food bargains. "
+            "For `discount_percent`, report the effective average savings per item across the qualifying "
+            "quantity, not the markdown on only the cheapest item. For example, an equal-price pair with "
+            "the second item 80% off averages 40%; for mixed-price cheaper-item deals, use both regular "
+            "prices if visible, otherwise leave the percentage null. "
             "Read unit prices, pack sizes, purchase limits, and validity dates accurately. "
             "Never invent a price. For unclear multi-buy math, use null for promo_price_pln, explain the deal in "
             "promo_mechanism, and retain the printed terms in notes. "

@@ -1119,7 +1119,7 @@ class ApiDataTests(unittest.TestCase):
             "1 + 1 GRATIS": 50,
             "3+2 szt. gratis": 40,
             "10+10": None,
-            "second item -50%": None,
+            "second item -50%": 25,
         }
         for mechanism, expected in cases.items():
             with self.subTest(mechanism=mechanism):
@@ -1133,7 +1133,55 @@ class ApiDataTests(unittest.TestCase):
             discount_percent=25,
             promo_mechanism="2+1 gratis",
         )
-        self.assertEqual(api._effective_discount_percent(explicit_discount), 25)
+        self.assertEqual(api._effective_discount_percent(explicit_discount), 33)
+
+        second_discount = SimpleNamespace(
+            discount_percent=84,
+            promo_mechanism="drugi 84% taniej",
+            regular_price_pln=6.99,
+            promo_price_pln=3.99,
+        )
+        self.assertEqual(api._effective_discount_percent(second_discount), 42)
+
+        cheaper_second_discount = SimpleNamespace(
+            discount_percent=80,
+            promo_mechanism="Każda z 2 sztuk drugi, tańszy produkt -80%",
+            regular_price_pln=None,
+            promo_price_pln=None,
+        )
+        self.assertEqual(api._effective_discount_percent(cheaper_second_discount), 40)
+
+        ai_calculated_cheaper_discount = SimpleNamespace(
+            discount_percent=31,
+            promo_mechanism="Każda z 2 sztuk drugi, tańszy produkt -80%",
+            regular_price_pln=30.0,
+            promo_price_pln=5.0,
+        )
+        self.assertEqual(api._effective_discount_percent(ai_calculated_cheaper_discount), 31)
+
+        unknown_cheaper_discount = SimpleNamespace(
+            discount_percent=None,
+            promo_mechanism="Każda z 2 sztuk drugi, tańszy produkt -80%",
+            regular_price_pln=None,
+            promo_price_pln=None,
+        )
+        self.assertIsNone(api._effective_discount_percent(unknown_cheaper_discount))
+
+        third_for_one_zloty = SimpleNamespace(
+            discount_percent=87,
+            promo_mechanism="trzeci za 1 zł",
+            regular_price_pln=7.99,
+            promo_price_pln=1.0,
+        )
+        self.assertEqual(api._effective_discount_percent(third_for_one_zloty), 29)
+
+        no_regular_price = SimpleNamespace(
+            discount_percent=87,
+            promo_mechanism="trzeci za 1 zł",
+            regular_price_pln=None,
+            promo_price_pln=1.0,
+        )
+        self.assertIsNone(api._effective_discount_percent(no_regular_price))
 
         offer = SimpleNamespace(
             id=1,

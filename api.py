@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -12,6 +13,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import PlainTextResponse, Response
+from PIL import Image
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import and_, func, or_, select
@@ -24,6 +26,7 @@ from database import ApiKey, ApiToken, ApiUsageDaily, Leaflet, Offer, User, init
 
 ROOT = Path(__file__).resolve().parent
 IMAGE_DIR = Path(os.getenv("DOWNLOAD_DIR", str(ROOT / "downloaded_leaflets")))
+logger = logging.getLogger(__name__)
 TOKEN_TTL_DAYS = int(os.getenv("TOKEN_TTL_DAYS", "30"))
 PUBLIC_SITE_URL = os.getenv("PUBLIC_SITE_URL", "").strip().rstrip("/")
 API_PORTAL_URL = os.getenv("API_PORTAL_URL", "").strip().rstrip("/")
@@ -583,7 +586,7 @@ def _is_future_promotion(offer: Offer, leaflet: Leaflet, target_date: date) -> b
 
 def _serialize_leaflet(leaflet: Leaflet) -> dict:
     leaflet_dir = IMAGE_DIR / leaflet.store / leaflet.leaflet_id
-    local_pages = []
+    image_paths: dict[int, dict[str, Path]] = {}
     if leaflet_dir.is_dir():
         for path in leaflet_dir.iterdir():
             if path.is_file() and path.name.startswith("page_") and path.suffix.lower() in {
@@ -596,8 +599,30 @@ def _serialize_leaflet(leaflet: Leaflet) -> dict:
                     number = int(path.stem.removeprefix("page_"))
                 except ValueError:
                     continue
-                local_pages.append({"number": number, "url": f"/images/{leaflet.store}/{leaflet.leaflet_id}/{path.name}"})
-    local_pages.sort(key=lambda page: page["number"])
+                image_format = "jpeg" if path.suffix.lower() in {".jpg", ".jpeg"} else path.suffix.lower()[1:]
+                image_paths.setdefault(number, {})[image_format] = path
+
+    local_pages = []
+    for number, formats in sorted(image_paths.items()):
+        webp_path = formats.get("webp")
+        if webp_path:
+            fallback_path = _create_jpeg_fallback(webp_path)
+            page = {
+                "number": number,
+                "url": f"/images/{leaflet.store}/{leaflet.leaflet_id}/{webp_path.name}",
+            }
+            if fallback_path:
+                page["fallback_url"] = (
+                    f"/images/{leaflet.store}/{leaflet.leaflet_id}/{fallback_path.name}"
+                )
+        else:
+            image_path = formats.get("jpeg") or formats.get("png")
+            page = {
+                "number": number,
+                "url": f"/images/{leaflet.store}/{leaflet.leaflet_id}/{image_path.name}",
+            }
+        local_pages.append(page)
+
     return {
         "store": leaflet.store,
         "store_variant": leaflet.store_variant,
@@ -611,6 +636,35 @@ def _serialize_leaflet(leaflet: Leaflet) -> dict:
         "local_pages": local_pages,
         "offers": [_serialize_offer(offer, leaflet) for offer in leaflet.offers],
     }
+
+
+def _create_jpeg_fallback(webp_path: Path) -> Path | None:
+    fallback_path = webp_path.with_suffix(".jpg")
+    if fallback_path.is_file():
+        return fallback_path
+
+    temporary_path = fallback_path.with_name(
+        f".{fallback_path.name}.{secrets.token_hex(4)}.tmp"
+    )
+    try:
+        with Image.open(webp_path) as source:
+            if "A" in source.getbands():
+                rgba = source.convert("RGBA")
+                jpeg_image = Image.new("RGB", rgba.size, "white")
+                jpeg_image.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                jpeg_image = source.convert("RGB")
+            jpeg_image.save(temporary_path, format="JPEG", quality=90, optimize=True)
+        os.replace(temporary_path, fallback_path)
+        return fallback_path
+    except (OSError, ValueError) as error:
+        logger.warning("Could not create JPEG fallback for %s: %s", webp_path, error)
+        return None
+    finally:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 @app.on_event("startup")

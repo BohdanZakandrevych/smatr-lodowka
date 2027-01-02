@@ -1,11 +1,14 @@
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from os import environ
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
+from PIL import Image
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.pool import StaticPool
 
@@ -1033,6 +1036,35 @@ class ApiDataTests(unittest.TestCase):
 
         self.assertEqual(result["leaflet_id"], "shared-id")
         self.assertEqual([offer["product_name"] for offer in result["offers"]], ["Offer from lidl"])
+
+    def test_webp_leaflet_pages_include_a_jpeg_fallback(self) -> None:
+        with TemporaryDirectory() as temporary_directory:
+            image_directory = Path(temporary_directory) / "lidl" / "webp-leaflet"
+            image_directory.mkdir(parents=True)
+            webp_path = image_directory / "page_001.webp"
+            Image.new("RGB", (4, 3), "white").save(webp_path, format="WEBP")
+            leaflet = SimpleNamespace(
+                store="lidl",
+                leaflet_id="webp-leaflet",
+                store_variant="regular",
+                source_url=None,
+                validity=None,
+                pages_processed=1,
+                generated_at=datetime.now(timezone.utc),
+                models_used="",
+                offers=[],
+            )
+
+            with patch.object(api, "IMAGE_DIR", Path(temporary_directory)):
+                result = api._serialize_leaflet(leaflet)
+
+            page = result["local_pages"][0]
+            self.assertEqual(page["url"], "/images/lidl/webp-leaflet/page_001.webp")
+            self.assertEqual(
+                page["fallback_url"], "/images/lidl/webp-leaflet/page_001.jpg"
+            )
+            with Image.open(image_directory / "page_001.jpg") as fallback:
+                self.assertEqual(fallback.format, "JPEG")
 
 
 if __name__ == "__main__":

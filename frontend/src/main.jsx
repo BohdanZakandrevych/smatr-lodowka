@@ -444,7 +444,7 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
           <article className="api-reference-card">
             <h3>Latest leaflet</h3>
             <p><code>{"GET /api/public/stores/{store}/latest"}</code> or protected <code>{"GET /api/stores/{store}/latest"}</code></p>
-            <p>Returns leaflet metadata, page image URLs, and offers grouped by their page numbers.</p>
+            <p>Returns leaflet metadata, page image URLs, and offers grouped by page. WebP scans include a JPEG fallback for older browsers.</p>
           </article>
           <article className="api-reference-card">
             <h3>Leaflet by ID</h3>
@@ -719,8 +719,16 @@ function LeafletPage({ stores, showStoreVariants }) {
                 <div className="magazine-page-content">
                   <div className="magazine-image">
                     {pageImage ? (
-                      <a href={pageImage.url} target="_blank" rel="noreferrer">
-                        <img src={pageImage.url} alt={`${formatStoreName(store)} leaflet ${leaflet.leaflet_id}, page ${pageNumber}`} />
+                      <a href={pageImage.fallback_url || pageImage.url} target="_blank" rel="noreferrer">
+                        <picture>
+                          {pageImage.fallback_url && (
+                            <source srcSet={pageImage.url} type="image/webp" />
+                          )}
+                          <img
+                            src={pageImage.fallback_url || pageImage.url}
+                            alt={`${formatStoreName(store)} leaflet ${leaflet.leaflet_id}, page ${pageNumber}`}
+                          />
+                        </picture>
                       </a>
                     ) : <div className="empty">Page scan not available.</div>}
                   </div>

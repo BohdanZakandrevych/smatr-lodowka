@@ -139,6 +139,7 @@ h1 { margin: 4px 0 0; font-size: 27px; letter-spacing: -.4px; }
 .offer-fields .wide { grid-column: 1 / -1; }
 .offer-fields dt { color: var(--muted); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .35px; }
 .offer-fields dd { word-wrap: break-word; overflow-wrap: anywhere; margin: 2px 0 0; font-size: 12px; line-height: 1.4; }
+.offer-source-link { display: inline-block; margin-top: 10px; color: var(--green); font-size: 12px; font-weight: 700; }
 .panel { overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: white; box-shadow: 0 3px 14px rgba(24, 60, 36, .06); }
 .panel-head { display: flex; align-items: center; justify-content: space-between; padding: 13px 16px; border-bottom: 1px solid var(--line); }
 .panel-head h2 { margin: 0; font-size: 14px; }

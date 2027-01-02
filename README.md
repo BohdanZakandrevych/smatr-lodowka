@@ -1,6 +1,6 @@
 # Promocje Skrapper
 
-Promocje Skrapper is an independent, non-commercial project that organizes public supermarket promotion leaflets. It is not a retailer, sells no products, and is not affiliated with or endorsed by the listed supermarkets. The home page describes the project; latest leaflets (`/leaflets`) and offer search (`/search`) are open read-only pages. The **API** page (`/api-guide`) explains endpoints and integration details. Programmatic data endpoints require a dedicated API key; account login/registration, key creation/revocation, and usage charts live on the separate API Access page (`/api-access`). Contact: Bohdan.zakhandrevych@bozbase.com.
+Promocje Skrapper is an independent, non-commercial project that organizes public supermarket promotion leaflets. It is not a retailer, sells no products, and is not affiliated with or endorsed by the listed supermarkets. The home page describes the project; latest leaflets (`/leaflets`) and offer search (`/search`) are open read-only pages. Search results link to the exact leaflet page where each promotion was found. The **API** page (`/api-guide`) explains endpoints and integration details. Programmatic data endpoints require a dedicated API key; account login/registration, key creation/revocation, and usage charts live on the separate API Access page (`/api-access`). Contact: Bohdan.zakhandrevych@bozbase.com.
 
 ## Run the app (including iOS 10.3.4 Safari)
 

@@ -61,7 +61,20 @@ async function api(path, options = {}, useAccountToken = true) {
   return body;
 }
 
-function OfferCard({ offer, showVariantLabel = false }) {
+function OfferCard({
+  offer,
+  showVariantLabel = false,
+  showSourceLink = false,
+  siteURL = window.location.origin,
+}) {
+  const sourcePageURL = offer.store && offer.leaflet_id && offer.page_number
+    ? `${siteURL}/leaflets?${new URLSearchParams({
+      store: offer.store,
+      leaflet_id: String(offer.leaflet_id),
+      page: String(offer.page_number),
+    })}#leaflet-page-${offer.page_number}`
+    : null;
+
   return (
     <article className="offer">
       <div className="offer-title">
@@ -93,6 +106,11 @@ function OfferCard({ offer, showVariantLabel = false }) {
           ) : null,
         )}
       </dl>
+      {showSourceLink && sourcePageURL && (
+        <a className="offer-source-link" href={sourcePageURL}>
+          View source leaflet page {offer.page_number}
+        </a>
+      )}
     </article>
   );
 }
@@ -474,7 +492,7 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
   );
 }
 
-function SearchPage({ stores, categories, showStoreVariants }) {
+function SearchPage({ stores, categories, showStoreVariants, siteURL }) {
   const [query, setQuery] = useState("");
   const [store, setStore] = useState("");
   const [categoryFilters, setCategoryFilters] = useState([]);
@@ -611,7 +629,7 @@ function SearchPage({ stores, categories, showStoreVariants }) {
       </div>
       {error && <p className="error">{error}</p>}
       {result.items.length ? (
-        <div className="search-results">{result.items.map((offer) => <OfferCard key={offer.id} offer={offer} showVariantLabel={showStoreVariants} />)}</div>
+        <div className="search-results">{result.items.map((offer) => <OfferCard key={offer.id} offer={offer} showVariantLabel={showStoreVariants} showSourceLink siteURL={siteURL} />)}</div>
       ) : <div className="empty">No offers match these filters.</div>}
       <div className="pagination">
         <button disabled={offset === 0} onClick={() => setOffset(Math.max(offset - 30, 0))}>Previous</button>
@@ -627,7 +645,10 @@ function subcategoryFilterLabel(filters) {
 }
 
 function LeafletPage({ stores, showStoreVariants }) {
-  const [store, setStore] = useState("");
+  const requestedParams = new URLSearchParams(window.location.search);
+  const requestedLeafletId = requestedParams.get("leaflet_id");
+  const requestedPage = requestedParams.get("page");
+  const [store, setStore] = useState(requestedParams.get("store") || "");
   const [storeVariant, setStoreVariant] = useState("");
   const [leaflet, setLeaflet] = useState(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -641,11 +662,19 @@ function LeafletPage({ stores, showStoreVariants }) {
     const params = new URLSearchParams();
     if (storeVariant) params.set("store_variant", storeVariant);
     const query = params.toString();
-    api(`/api/public/stores/${encodeURIComponent(store)}/latest${query ? `?${query}` : ""}`, {}, false)
+    const leafletURL = requestedLeafletId
+      ? `/api/public/stores/${encodeURIComponent(store)}/leaflets/${encodeURIComponent(requestedLeafletId)}/offers`
+      : `/api/public/stores/${encodeURIComponent(store)}/latest${query ? `?${query}` : ""}`;
+    api(leafletURL, {}, false)
       .then((data) => { if (active) { setLeaflet(data); setError(""); setLoading(false); } })
       .catch((requestError) => { if (active) { setLeaflet(null); setError(requestError.message); setLoading(false); } });
     return () => { active = false; };
   }, [store, storeVariant, refreshKey]);
+
+  useEffect(() => {
+    if (!leaflet || !requestedPage) return;
+    document.getElementById(`leaflet-page-${requestedPage}`)?.scrollIntoView(true);
+  }, [leaflet, requestedPage]);
 
   useEffect(() => {
     if (!store && stores.length) setStore(stores[0].name);
@@ -682,7 +711,7 @@ function LeafletPage({ stores, showStoreVariants }) {
             const pageImage = leaflet.local_pages.find((item) => item.number === pageNumber);
             const pageOffers = leaflet.offers.filter((offer) => Number(offer.page_number) === pageNumber);
             return (
-              <section className="panel magazine-page" key={pageNumber}>
+              <section className="panel magazine-page" id={`leaflet-page-${pageNumber}`} key={pageNumber}>
                 <div className="panel-head">
                   <h2>Page {pageNumber} / {pageCount}</h2>
                   <span className="subtle">{pageOffers.length} offers</span>
@@ -861,7 +890,7 @@ function App() {
           : isApiAccess
             ? <ApiAccessPage apiPortalURL={apiPortalURL} apiEndpointsURL={apiEndpointsURL} />
             : isSearch
-              ? <SearchPage stores={stores} categories={categories} showStoreVariants={showStoreVariants} />
+              ? <SearchPage stores={stores} categories={categories} showStoreVariants={showStoreVariants} siteURL={siteURL} />
               : isLeaflets
                 ? <LeafletPage stores={stores} showStoreVariants={showStoreVariants} />
                 : <AboutPage siteURL={siteURL} apiPortalURL={apiPortalURL} />}

@@ -69,7 +69,11 @@ class PromoItem(BaseModel):
         default=None, description="Previous/regular price in PLN before discount, if shown."
     )
     discount_percent: Optional[int] = Field(
-        default=None, description="Explicit discount percentage if shown (e.g. 50 for -50%)."
+        default=None,
+        description=(
+            "Explicit discount percentage if shown (e.g. 50 for -50%); leave null if absent. "
+            "The API derives an equivalent per-item percentage for explicit free-item deals."
+        ),
     )
     pack_size: Optional[str] = Field(
         default=None, description="Weight/volume/count per unit, e.g. '500 g', '1 l', '6 szt.'."

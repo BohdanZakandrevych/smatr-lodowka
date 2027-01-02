@@ -276,7 +276,7 @@ def _serialize_offer(offer: Offer, leaflet: Leaflet) -> dict:
         "subcategory": offer.subcategory,
         "promo_price_pln": offer.promo_price_pln,
         "regular_price_pln": offer.regular_price_pln,
-        "discount_percent": offer.discount_percent,
+        "discount_percent": _effective_discount_percent(offer),
         "pack_size": offer.pack_size,
         "unit_price": offer.unit_price,
         "promo_mechanism": offer.promo_mechanism,
@@ -287,6 +287,25 @@ def _serialize_offer(offer: Offer, leaflet: Leaflet) -> dict:
         "value_score": offer.value_score,
         "notes": offer.notes,
     }
+
+
+def _effective_discount_percent(offer: Offer) -> int | None:
+    if offer.discount_percent is not None:
+        return offer.discount_percent
+
+    match = re.search(
+        r"(?<!\d)(\d+)\s*\+\s*(\d+)\s*(?:szt(?:uk)?\.?\s*)?(?:gratis|free)\b",
+        offer.promo_mechanism or "",
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    paid_quantity, free_quantity = (int(value) for value in match.groups())
+    total_quantity = paid_quantity + free_quantity
+    if paid_quantity <= 0 or free_quantity <= 0 or total_quantity <= 0:
+        return None
+    return round(free_quantity * 100 / total_quantity)
 
 
 def _normalize_search_text(value: str) -> str:

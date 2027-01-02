@@ -1066,6 +1066,58 @@ class ApiDataTests(unittest.TestCase):
             with Image.open(image_directory / "page_001.jpg") as fallback:
                 self.assertEqual(fallback.format, "JPEG")
 
+    def test_free_item_promotions_get_effective_discount_percent(self) -> None:
+        cases = {
+            "2+1 gratis": 33,
+            "1 + 1 GRATIS": 50,
+            "3+2 szt. gratis": 40,
+            "10+10": None,
+            "second item -50%": None,
+        }
+        for mechanism, expected in cases.items():
+            with self.subTest(mechanism=mechanism):
+                offer = SimpleNamespace(
+                    discount_percent=None,
+                    promo_mechanism=mechanism,
+                )
+                self.assertEqual(api._effective_discount_percent(offer), expected)
+
+        explicit_discount = SimpleNamespace(
+            discount_percent=25,
+            promo_mechanism="2+1 gratis",
+        )
+        self.assertEqual(api._effective_discount_percent(explicit_discount), 25)
+
+        offer = SimpleNamespace(
+            id=1,
+            product_name="Test product",
+            brand=None,
+            category="other",
+            subcategory=None,
+            promo_price_pln=None,
+            regular_price_pln=None,
+            discount_percent=None,
+            pack_size=None,
+            unit_price=None,
+            promo_mechanism="2+1 gratis",
+            loyalty_required=None,
+            purchase_limit=None,
+            valid_dates=None,
+            page_number=1,
+            value_score=5,
+            notes=None,
+        )
+        leaflet = SimpleNamespace(
+            store="lidl",
+            store_variant="regular",
+            leaflet_id="discount-test",
+            validity=None,
+            generated_at=datetime.now(timezone.utc),
+        )
+        serialized = api._serialize_offer(offer, leaflet)
+        self.assertIsNone(serialized["promo_price_pln"])
+        self.assertEqual(serialized["discount_percent"], 33)
+
 
 if __name__ == "__main__":
     unittest.main()

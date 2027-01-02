@@ -171,6 +171,10 @@ class ApiDataTests(unittest.TestCase):
         protected_tree = schema["paths"]["/api/category-tree"]["get"]
         public_leaflet = schema["paths"]["/api/public/leaflets/{leaflet_id}/offers"]["get"]
         protected_leaflet = schema["paths"]["/api/leaflets/{leaflet_id}/offers"]["get"]
+        public_search_parameters = {
+            parameter["name"]
+            for parameter in public["parameters"]
+        }
 
         self.assertIn("security", protected)
         self.assertNotIn("security", public)
@@ -179,6 +183,7 @@ class ApiDataTests(unittest.TestCase):
         self.assertIn("security", protected_tree)
         self.assertNotIn("security", public_leaflet)
         self.assertIn("security", protected_leaflet)
+        self.assertIn("promotion_date", public_search_parameters)
 
     def test_openapi_routes_use_their_assigned_domain_hosts(self) -> None:
         previous_schema = api.app.openapi_schema
@@ -745,6 +750,50 @@ class ApiDataTests(unittest.TestCase):
         self.assertEqual(
             [item["product_name"] for item in result["items"]],
             ["Earlier offer", "Later offer"],
+        )
+
+    def test_search_filters_offers_valid_on_a_selected_historical_date(self) -> None:
+        selected_date = date.today() - timedelta(days=14)
+        other_date = selected_date + timedelta(days=1)
+        generated_at = datetime.now(timezone.utc)
+        with database.session_scope() as session:
+            for name, valid_date in (
+                ("Promotion on selected date", selected_date),
+                ("Promotion on another date", other_date),
+            ):
+                date_text = valid_date.strftime("%d.%m.%Y")
+                session.add(
+                    database.Leaflet(
+                        store="lidl",
+                        leaflet_id=name,
+                        validity=date_text,
+                        generated_at=generated_at,
+                        offers=[
+                            database.Offer(
+                                product_name=name,
+                                category="dairy",
+                                subcategory="milk",
+                                promo_price_pln=2.0,
+                                valid_dates=date_text,
+                                page_number=1,
+                                value_score=5,
+                            )
+                        ],
+                    )
+                )
+            session.flush()
+
+            result = api.public_search_offers(
+                session,
+                limit=30,
+                offset=0,
+                promotion_date=selected_date,
+            )
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(
+            result["items"][0]["product_name"],
+            "Promotion on selected date",
         )
 
     def test_offer_search_keeps_richest_duplicate_across_leaflets_and_stores(self) -> None:

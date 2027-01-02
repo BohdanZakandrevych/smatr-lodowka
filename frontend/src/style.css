@@ -112,6 +112,7 @@ h1 { margin: 4px 0 0; font-size: 27px; letter-spacing: -.4px; }
 .search-filters > label { margin: 0 12px 12px 0; }
 .search-filters .search-wide { flex: 1 1 360px; }
 .search-filters .include-expired { display: flex; align-items: center; min-width: 0; }
+.search-filters .promotion-date-help { flex: 1 1 100%; margin: -4px 0 10px; }
 .include-expired input { width: 16px; height: 16px; min-height: 16px; margin: 0; }
 .category-filter-tree { flex: 1 1 100%; margin: 4px 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
 .category-filter-tree summary { color: var(--green); font-weight: 700; cursor: pointer; }

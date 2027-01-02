@@ -1023,6 +1023,7 @@ def search_offers(
     include_expired: bool = False,
     category_filter: Annotated[list[str] | None, Query()] = None,
     sort_by: Literal["newest", "value", "validity_asc", "validity_desc"] = "newest",
+    promotion_date: date | None = None,
 ) -> dict:
     return _search_offers(
         session,
@@ -1035,6 +1036,7 @@ def search_offers(
         include_expired,
         category_filter,
         sort_by,
+        promotion_date,
     )
 
 
@@ -1050,6 +1052,7 @@ def public_search_offers(
     include_expired: bool = False,
     category_filter: Annotated[list[str] | None, Query()] = None,
     sort_by: Literal["newest", "value", "validity_asc", "validity_desc"] = "newest",
+    promotion_date: date | None = None,
 ) -> dict:
     return _search_offers(
         session,
@@ -1062,6 +1065,7 @@ def public_search_offers(
         include_expired,
         category_filter,
         sort_by,
+        promotion_date,
     )
 
 
@@ -1076,6 +1080,7 @@ def _search_offers(
     include_expired: bool,
     category_filters: list[str] | None = None,
     sort_by: str = "newest",
+    promotion_date: date | None = None,
 ) -> dict:
     query = select(Offer, Leaflet).join(Leaflet, Offer.leaflet_pk == Leaflet.id)
     filters = []
@@ -1119,7 +1124,12 @@ def _search_offers(
     rows = session.execute(ordered_query).all()
     if q:
         rows = _filter_search_rows(q, rows)
-    if not include_expired:
+    if promotion_date is not None and not include_expired:
+        rows = [
+            row for row in rows
+            if _is_current_promotion(row[0], row[1], promotion_date)
+        ]
+    elif not include_expired:
         current_date = datetime.now(timezone.utc).date()
         rows = [
             row for row in rows
@@ -1127,7 +1137,7 @@ def _search_offers(
         ]
     unique_rows = _deduplicate_search_rows(rows)
     if sort_by in {"validity_asc", "validity_desc"}:
-        current_date = datetime.now(timezone.utc).date()
+        current_date = promotion_date or datetime.now(timezone.utc).date()
 
         def validity_sort_key(row: tuple[Offer, Leaflet]) -> tuple[bool, int, str]:
             offer, leaflet = row

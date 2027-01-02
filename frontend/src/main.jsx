@@ -444,6 +444,7 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
               <li><code>store</code>, <code>category</code> — narrow results.</li>
               <li><code>limit</code> — 1–100 (default 50); <code>offset</code> — default 0.</li>
               <li><code>include_expired=true</code> — include expired or undated promotions.</li>
+              <li><code>promotion_date=YYYY-MM-DD</code> — only promotions valid on the selected calendar date.</li>
               <li><code>sort_by</code> — <code>newest</code>, <code>value</code>, <code>validity_asc</code>, or <code>validity_desc</code>.</li>
               <li><code>store_variant</code> — optional Biedronka magazine filter; API support remains available if viewer controls are hidden.</li>
             </ul>
@@ -479,6 +480,7 @@ function SearchPage({ stores, categories, showStoreVariants }) {
   const [categoryFilters, setCategoryFilters] = useState([]);
   const [storeVariant, setStoreVariant] = useState("");
   const [sortBy, setSortBy] = useState("newest");
+  const [promotionDate, setPromotionDate] = useState("");
   const [includeExpired, setIncludeExpired] = useState(false);
   const [result, setResult] = useState({ items: [], total: 0 });
   const [offset, setOffset] = useState(0);
@@ -491,13 +493,14 @@ function SearchPage({ stores, categories, showStoreVariants }) {
     categoryFilters.forEach((selection) => params.append("category_filter", selection));
     if (storeVariant) params.set("store_variant", storeVariant);
     params.set("sort_by", sortBy);
+    if (promotionDate) params.set("promotion_date", promotionDate);
     if (includeExpired) params.set("include_expired", "true");
     let active = true;
     api(`/api/public/offers?${params}`, {}, false)
       .then((data) => { if (active) { setResult(data); setError(""); } })
       .catch((requestError) => { if (active) setError(requestError.message); });
     return () => { active = false; };
-  }, [query, store, categoryFilters, storeVariant, sortBy, includeExpired, offset]);
+  }, [query, store, categoryFilters, storeVariant, sortBy, promotionDate, includeExpired, offset]);
 
   function updateFilter(setter) {
     return (event) => {
@@ -530,6 +533,17 @@ function SearchPage({ stores, categories, showStoreVariants }) {
             <option value="validity_desc">Promotion date (latest first)</option>
           </select>
         </label>
+        <label>Promotions valid on
+          <input
+            type="date"
+            value={promotionDate}
+            onChange={updateFilter(setPromotionDate)}
+            aria-describedby="promotion-date-help"
+          />
+        </label>
+        <span className="subtle promotion-date-help" id="promotion-date-help">
+          Leave blank to show promotions valid today.
+        </span>
         {categories.length > 0 && <details className="category-filter-tree">
           <summary>Categories{subcategoryFilterLabel(categoryFilters)}</summary>
           <div className="category-filter-groups">

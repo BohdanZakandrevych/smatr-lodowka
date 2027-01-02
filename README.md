@@ -103,6 +103,7 @@ The web viewer uses anonymous, read-only `/api/public/...` routes on the public 
 - `GET /api/public/stores/{store}/latest?store_variant=traditional_counter` — newest matching magazine and pages; variant filter is optional.
 - `GET /api/public/leaflets/{leaflet_id}/offers?store=biedronka` — all analyzed offers and page images for a leaflet ID; omit `store` only if that ID is unique across stores. Protected variants are `GET /api/leaflets/{leaflet_id}/offers?store=biedronka` and `GET /api/stores/{store}/leaflets/{leaflet_id}/offers`.
 - `GET /api/public/offers?q=milk&store=lidl&category=dairy&limit=30&offset=0` — public viewer search.
+- Add `promotion_date=2027-01-01` to show offers whose promotion is valid on that calendar date; the search page also has a date picker. Without it, the viewer shows promotions valid today.
 - Repeat `category_filter=parent::subcategory` to search selected subcategories across multiple parent categories. `sort_by` supports `newest`, `value`, `validity_asc`, and `validity_desc`. Existing `category` and category list endpoints remain supported.
 - `GET /api/stores` and `/api/categories` — API-key protected filter choices.
 - `GET /api/stores/{store}/latest?store_variant=traditional_counter` — API-key protected latest magazine.

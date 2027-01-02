@@ -62,7 +62,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
       SCRAPER_BATCH_SIZE: ${SCRAPER_BATCH_SIZE:-5}
-      TZ: UTC
+      TZ: Europe/Warsaw
       DOWNLOAD_DIR: /app/downloaded_leaflets
     volumes:
       - ./downloaded_leaflets:/app/downloaded_leaflets

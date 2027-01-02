@@ -481,6 +481,20 @@ class ApiDataTests(unittest.TestCase):
                 SimpleNamespace(valid_dates="20.12-24.12"), current_leaflet, today
             )
         )
+        january_promotion = SimpleNamespace(
+            valid_dates="01.01 DO 31.01.2027"
+        )
+        december_date = date(2026, 12, 28)
+        self.assertFalse(
+            api._is_current_promotion(
+                january_promotion, SimpleNamespace(validity=None), december_date
+            )
+        )
+        self.assertTrue(
+            api._is_future_promotion(
+                january_promotion, SimpleNamespace(validity=None), december_date
+            )
+        )
 
     def test_offer_search_hides_legacy_by_default_without_deleting_it(self) -> None:
         today = date.today()
@@ -784,6 +798,25 @@ class ApiDataTests(unittest.TestCase):
                         ],
                     )
                 )
+            session.add(
+                database.Leaflet(
+                    store="lidl",
+                    leaflet_id="January 2027 promotion",
+                    validity=None,
+                    generated_at=generated_at,
+                    offers=[
+                        database.Offer(
+                            product_name="January 2027 promotion",
+                            category="dairy",
+                            subcategory="milk",
+                            promo_price_pln=2.0,
+                            valid_dates="01.01 DO 31.01.2027",
+                            page_number=1,
+                            value_score=5,
+                        )
+                    ],
+                )
+            )
             session.flush()
 
             result = api.public_search_offers(

@@ -514,11 +514,18 @@ def _validity_intervals(value: str | None, today: date) -> list[tuple[date, date
     intervals = []
     start_day, start_month, start_year = tokens[0]
     end_day, end_month, end_year = tokens[-1]
-    possible_start_years = (
-        [int(start_year) + (2000 if len(start_year) == 2 else 0)]
-        if start_year
-        else range(today.year - 1, today.year + 2)
-    )
+    if start_year:
+        possible_start_years = [
+            int(start_year) + (2000 if len(start_year) == 2 else 0)
+        ]
+    elif end_year:
+        explicit_end_year = int(end_year) + (2000 if len(end_year) == 2 else 0)
+        crosses_year = (end_month, end_day) < (start_month, start_day)
+        possible_start_years = [
+            explicit_end_year - (1 if crosses_year else 0)
+        ]
+    else:
+        possible_start_years = range(today.year - 1, today.year + 2)
     for candidate_year in possible_start_years:
         try:
             start = date(candidate_year, start_month, start_day)

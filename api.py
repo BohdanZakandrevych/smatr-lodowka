@@ -1120,7 +1120,14 @@ def search_offers(
     offset: Annotated[int, Query(ge=0)] = 0,
     include_expired: bool = False,
     category_filter: Annotated[list[str] | None, Query()] = None,
-    sort_by: Literal["newest", "value", "validity_asc", "validity_desc"] = "newest",
+    sort_by: Literal[
+        "newest",
+        "value",
+        "validity_asc",
+        "validity_desc",
+        "discount_asc",
+        "discount_desc",
+    ] = "newest",
     promotion_date: date | None = None,
 ) -> dict:
     return _search_offers(
@@ -1149,7 +1156,14 @@ def public_search_offers(
     offset: Annotated[int, Query(ge=0)] = 0,
     include_expired: bool = False,
     category_filter: Annotated[list[str] | None, Query()] = None,
-    sort_by: Literal["newest", "value", "validity_asc", "validity_desc"] = "newest",
+    sort_by: Literal[
+        "newest",
+        "value",
+        "validity_asc",
+        "validity_desc",
+        "discount_asc",
+        "discount_desc",
+    ] = "newest",
     promotion_date: date | None = None,
 ) -> dict:
     return _search_offers(
@@ -1254,6 +1268,21 @@ def _search_offers(
         unique_rows.sort(key=validity_sort_key)
     elif sort_by == "value":
         unique_rows.sort(key=lambda row: row[0].value_score, reverse=True)
+    elif sort_by in {"discount_asc", "discount_desc"}:
+        descending = sort_by == "discount_desc"
+
+        def discount_sort_key(row: tuple[Offer, Leaflet]) -> tuple[bool, int, str]:
+            offer, _ = row
+            discount = _effective_discount_percent(offer)
+            if discount is None:
+                return (True, 0, offer.product_name.casefold())
+            return (
+                False,
+                -discount if descending else discount,
+                offer.product_name.casefold(),
+            )
+
+        unique_rows.sort(key=discount_sort_key)
     total = len(unique_rows)
     rows = unique_rows[offset : offset + limit]
     return {"items": [_serialize_offer(offer, leaflet) for offer, leaflet in rows], "total": total}

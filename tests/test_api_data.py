@@ -770,6 +770,53 @@ class ApiDataTests(unittest.TestCase):
             ["Earlier offer", "Later offer"],
         )
 
+    def test_search_can_sort_by_effective_discount_percentage(self) -> None:
+        today = date.today().strftime("%d.%m.%Y")
+        generated_at = datetime.now(timezone.utc)
+        offers = [
+            ("2+1 free", None, "2+1 gratis"),
+            ("Explicit discount", 20, None),
+            ("Unknown discount", None, None),
+        ]
+        with database.session_scope() as session:
+            for name, discount, mechanism in offers:
+                session.add(
+                    database.Leaflet(
+                        store="lidl",
+                        leaflet_id=name,
+                        validity=today,
+                        generated_at=generated_at,
+                        offers=[
+                            database.Offer(
+                                product_name=name,
+                                category="dairy",
+                                promo_price_pln=None,
+                                discount_percent=discount,
+                                promo_mechanism=mechanism,
+                                valid_dates=today,
+                                page_number=1,
+                                value_score=5,
+                            )
+                        ],
+                    )
+                )
+            session.flush()
+            descending = api.public_search_offers(
+                session, limit=30, offset=0, sort_by="discount_desc"
+            )
+            ascending = api.public_search_offers(
+                session, limit=30, offset=0, sort_by="discount_asc"
+            )
+
+        self.assertEqual(
+            [item["product_name"] for item in descending["items"]],
+            ["2+1 free", "Explicit discount", "Unknown discount"],
+        )
+        self.assertEqual(
+            [item["product_name"] for item in ascending["items"]],
+            ["Explicit discount", "2+1 free", "Unknown discount"],
+        )
+
     def test_search_filters_offers_valid_on_a_selected_historical_date(self) -> None:
         selected_date = date.today() - timedelta(days=14)
         offers = [

@@ -463,7 +463,7 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
               <li><code>limit</code> — 1–100 (default 50); <code>offset</code> — default 0.</li>
               <li><code>include_expired=true</code> — include expired or undated promotions, but not future-dated promotions.</li>
               <li><code>promotion_date=YYYY-MM-DD</code> — only promotions valid on the selected calendar date.</li>
-              <li><code>sort_by</code> — <code>newest</code>, <code>value</code>, <code>validity_asc</code>, or <code>validity_desc</code>.</li>
+              <li><code>sort_by</code> — <code>newest</code>, <code>value</code>, <code>validity_asc</code>, <code>validity_desc</code>, <code>discount_desc</code>, or <code>discount_asc</code>.</li>
               <li><code>store_variant</code> — optional Biedronka magazine filter; API support remains available if viewer controls are hidden.</li>
             </ul>
           </article>
@@ -547,6 +547,8 @@ function SearchPage({ stores, categories, showStoreVariants, siteURL }) {
           <select value={sortBy} onChange={updateFilter(setSortBy)}>
             <option value="newest">Newest magazines</option>
             <option value="value">Best value score</option>
+            <option value="discount_desc">Discount (highest first)</option>
+            <option value="discount_asc">Discount (lowest first)</option>
             <option value="validity_asc">Promotion date (earliest first)</option>
             <option value="validity_desc">Promotion date (latest first)</option>
           </select>

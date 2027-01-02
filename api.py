@@ -556,6 +556,24 @@ def _is_current_promotion(offer: Offer, leaflet: Leaflet, today: date | None = N
     )
 
 
+def _is_future_promotion(offer: Offer, leaflet: Leaflet, target_date: date) -> bool:
+    intervals = _validity_intervals(offer.valid_dates, target_date)
+    if not intervals:
+        intervals = _validity_intervals(leaflet.validity, target_date)
+    if not intervals or any(start <= target_date <= end for start, end in intervals):
+        return False
+
+    nearest_start, nearest_end = min(
+        intervals,
+        key=lambda interval: (
+            (interval[0] - target_date).days
+            if target_date < interval[0]
+            else (target_date - interval[1]).days
+        ),
+    )
+    return nearest_start > target_date
+
+
 def _serialize_leaflet(leaflet: Leaflet) -> dict:
     leaflet_dir = IMAGE_DIR / leaflet.store / leaflet.leaflet_id
     local_pages = []
@@ -1124,20 +1142,19 @@ def _search_offers(
     rows = session.execute(ordered_query).all()
     if q:
         rows = _filter_search_rows(q, rows)
-    if promotion_date is not None and not include_expired:
-        rows = [
-            row for row in rows
-            if _is_current_promotion(row[0], row[1], promotion_date)
-        ]
-    elif not include_expired:
-        current_date = datetime.now(timezone.utc).date()
-        rows = [
-            row for row in rows
-            if _is_current_promotion(row[0], row[1], current_date)
-        ]
+    target_date = promotion_date or datetime.now(timezone.utc).date()
+    rows = [
+        row
+        for row in rows
+        if _is_current_promotion(row[0], row[1], target_date)
+        or (
+            include_expired
+            and not _is_future_promotion(row[0], row[1], target_date)
+        )
+    ]
     unique_rows = _deduplicate_search_rows(rows)
     if sort_by in {"validity_asc", "validity_desc"}:
-        current_date = promotion_date or datetime.now(timezone.utc).date()
+        current_date = target_date
 
         def validity_sort_key(row: tuple[Offer, Leaflet]) -> tuple[bool, int, str]:
             offer, leaflet = row

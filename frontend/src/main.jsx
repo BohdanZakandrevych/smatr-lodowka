@@ -443,7 +443,7 @@ function ApiGuidePage({ siteURL, apiPortalURL, apiEndpointsURL }) {
               <li><code>q</code> — words can be in any order; Polish accents, common inflections, minor spelling mistakes, and supported product synonyms are matched.</li>
               <li><code>store</code>, <code>category</code> — narrow results.</li>
               <li><code>limit</code> — 1–100 (default 50); <code>offset</code> — default 0.</li>
-              <li><code>include_expired=true</code> — include expired or undated promotions.</li>
+              <li><code>include_expired=true</code> — include expired or undated promotions, but not future-dated promotions.</li>
               <li><code>promotion_date=YYYY-MM-DD</code> — only promotions valid on the selected calendar date.</li>
               <li><code>sort_by</code> — <code>newest</code>, <code>value</code>, <code>validity_asc</code>, or <code>validity_desc</code>.</li>
               <li><code>store_variant</code> — optional Biedronka magazine filter; API support remains available if viewer controls are hidden.</li>
@@ -603,6 +603,11 @@ function SearchPage({ stores, categories, showStoreVariants }) {
           />
           Include expired or undated promotions
         </label>
+        {includeExpired && (
+          <span className="subtle promotion-date-help">
+            Future-dated promotions are still excluded.
+          </span>
+        )}
       </div>
       {error && <p className="error">{error}</p>}
       {result.items.length ? (

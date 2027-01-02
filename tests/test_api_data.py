@@ -488,6 +488,7 @@ class ApiDataTests(unittest.TestCase):
             ("Active promotion", today.strftime("%d.%m.%Y")),
             ("Expired promotion", (today - timedelta(days=1)).strftime("%d.%m.%Y")),
             ("Undated legacy offer", None),
+            ("Future promotion", (today + timedelta(days=1)).strftime("%d.%m.%Y")),
         ]
         with database.session_scope() as session:
             for index, (name, valid_dates) in enumerate(offers):
@@ -523,7 +524,7 @@ class ApiDataTests(unittest.TestCase):
             )
             self.assertEqual(all_result["total"], 3)
             self.assertEqual(
-                session.scalar(select(func.count()).select_from(database.Offer)), 3
+                session.scalar(select(func.count()).select_from(database.Offer)), 4
             )
 
     def test_search_matches_polish_inflections_for_offer_names(self) -> None:
@@ -713,8 +714,8 @@ class ApiDataTests(unittest.TestCase):
 
     def test_search_can_sort_by_promotion_validity(self) -> None:
         today = date.today()
-        later = today + timedelta(days=2)
-        earlier = today + timedelta(days=1)
+        later = today - timedelta(days=1)
+        earlier = today - timedelta(days=2)
         generated_at = datetime.now(timezone.utc)
         with database.session_scope() as session:
             for name, valid_date in (("Later offer", later), ("Earlier offer", earlier)):
@@ -754,19 +755,21 @@ class ApiDataTests(unittest.TestCase):
 
     def test_search_filters_offers_valid_on_a_selected_historical_date(self) -> None:
         selected_date = date.today() - timedelta(days=14)
-        other_date = selected_date + timedelta(days=1)
+        offers = [
+            ("Promotion on selected date", selected_date),
+            ("Expired before selected date", selected_date - timedelta(days=1)),
+            ("Future from selected date", selected_date + timedelta(days=1)),
+            ("Undated legacy offer", None),
+        ]
         generated_at = datetime.now(timezone.utc)
         with database.session_scope() as session:
-            for name, valid_date in (
-                ("Promotion on selected date", selected_date),
-                ("Promotion on another date", other_date),
-            ):
-                date_text = valid_date.strftime("%d.%m.%Y")
+            for name, valid_date in offers:
+                date_text = valid_date.strftime("%d.%m.%Y") if valid_date else None
                 session.add(
                     database.Leaflet(
                         store="lidl",
                         leaflet_id=name,
-                        validity=date_text,
+                        validity=None,
                         generated_at=generated_at,
                         offers=[
                             database.Offer(
@@ -788,12 +791,17 @@ class ApiDataTests(unittest.TestCase):
                 limit=30,
                 offset=0,
                 promotion_date=selected_date,
+                include_expired=True,
             )
 
-        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["total"], 3)
         self.assertEqual(
-            result["items"][0]["product_name"],
-            "Promotion on selected date",
+            {item["product_name"] for item in result["items"]},
+            {
+                "Promotion on selected date",
+                "Expired before selected date",
+                "Undated legacy offer",
+            },
         )
 
     def test_offer_search_keeps_richest_duplicate_across_leaflets_and_stores(self) -> None:
